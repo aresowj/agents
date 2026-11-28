@@ -191,3 +191,9 @@ Before pushing or opening a PR:
 3. Inspect diff for stale references, secrets, `.pi/auth.json` leaks.
 
 Never use CI as the first validation pass.
+
+## PR Review Follow-Up Context Hygiene
+
+- When addressing AI or human PR review comments, run test, lint, build, and log commands through `repowise distill` or the repo's compact test runner instead of dumping raw output.
+- Report only failing test names, exact `file:line` locations, and distilled error summaries; never paste full stack traces or passing test logs.
+- If a session already has heavy implementation context and needs multiple review-fix cycles, start a fresh session rather than stacking long fix loops onto the tail.
