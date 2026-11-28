@@ -20,9 +20,11 @@ Per-agent model routing (Plan on Opus; general-purpose and claude on Sonnet; Exp
   parallel waves: one worktree per plan, `run-worker` for execution, verification
   before each merge, and a live `plans/STATUS.md` schedule.
 - `platform-bugbash` — multi-round bugbash of an app on Android emulators, iOS
-  simulators or web browsers: sets up the toolchain and a Podman backend, walks
-  every screen signed in with seeded content on the most popular devices, and
-  collects fixes plus unit, integration, regression and e2e tests in one draft PR.
+  simulators or web browsers: sets up the toolchain and a Podman backend, asks
+  which platform to test and whether findings should be fixed, walks every screen
+  signed in with seeded content on the most popular devices, and records each
+  finding in a markdown report as it goes. It then points to the report, or hands
+  it to a fix subagent in a model you pick.
 
 Link a skill into a harness so it is discovered (symlink, so `git pull` updates it):
 
