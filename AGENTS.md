@@ -144,7 +144,7 @@ Execute a `plans/*.md` backlog with the `wave-orchestrator` skill (`skills/wave-
 
 ## Platform bugbash
 
-For a bugbash, QA pass or device walkthrough on Android, iOS or web, use the `platform-bugbash` skill (`skills/platform-bugbash/SKILL.md`): one draft PR that is never merged, tests for every fix, and every device in the matrix verified.
+For a bugbash, QA pass or device walkthrough on Android, iOS or web, use the `platform-bugbash` skill (`skills/platform-bugbash/SKILL.md`). It asks for the platform and whether findings should be fixed, walks every device in the matrix, and records each finding in a markdown report as it goes, without fixing anything during the run. If the user chooses fixes, a subagent fixes them from that report.
 
 ## Repowise (local code index)
 
@@ -191,3 +191,9 @@ Before pushing or opening a PR:
 3. Inspect diff for stale references, secrets, `.pi/auth.json` leaks.
 
 Never use CI as the first validation pass.
+
+## PR Review Follow-Up Context Hygiene
+
+- When addressing AI or human PR review comments, run test, lint, build, and log commands through `repowise distill` or the repo's compact test runner instead of dumping raw output.
+- Report only failing test names, exact `file:line` locations, and distilled error summaries; never paste full stack traces or passing test logs.
+- If a session already has heavy implementation context and needs multiple review-fix cycles, start a fresh session rather than stacking long fix loops onto the tail.
