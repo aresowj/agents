@@ -1,6 +1,6 @@
 ---
 name: platform-bugbash
-description: Run a bugbash of an app on one target platform (Android emulators, iOS simulators, or web browsers) across the most popular devices, with the app signed in and seeded with real content. Asks up front whether findings should be fixed later. Walks every screen, button and function, and records each bug, broken step or unexpected behaviour in a markdown report as it goes. Then either points the user to the report or hands it to a fix subagent in a model the user picks. Use when asked to bugbash, smoke-test, QA or "walk through" an app on Android, iOS or web devices.
+description: Run a bugbash of an app on one target platform (Android emulators, iOS simulators, or web browsers) across the most popular devices, with the app signed in and seeded with real content. Asks up front which platform to bugbash and whether findings should be fixed later. Walks every screen, button and function, and records each bug, broken step or unexpected behaviour in a markdown report as it goes. Then either points the user to the report or hands it to a fix subagent in a model the user picks. Use when asked to bugbash, smoke-test, QA or "walk through" an app on Android, iOS or web devices.
 ---
 
 # Platform Bugbash
@@ -16,7 +16,7 @@ Read these from the request; use the default when the user gives none.
 
 | Input | Default |
 |---|---|
-| Platform | Required: `android`, `ios` or `web`. |
+| Platform | Asked at start, unless the request names one: `android`, `ios` or `web`. No default. |
 | Rounds | 3 |
 | Devices | The 3 most popular profiles for the platform (see the platform reference). |
 | Required app state | A signed-in user with content populated (for a recipe app: recipes). |
@@ -55,15 +55,18 @@ Load the matching reference before setup, and only that one:
 
 ## Step 0: Ask first
 
-Before any setup, ask the user once with AskUserQuestion:
+Before any setup, ask the user with AskUserQuestion, in one call:
 
-- **Fix them**: after the run, you ask which model to use, and a subagent fixes
-  the findings from the report.
-- **Leave them**: the report is the deliverable, and another agent or person
-  fixes later.
+1. **Platform**: Android, iOS or web. Skip this question only when the request
+   already names one.
+2. **Fix mode**:
+   - **Fix them**: after the run, you ask which model to use, and a subagent
+     fixes the findings from the report.
+   - **Leave them**: the report is the deliverable, and another agent or person
+     fixes later.
 
-Keep the answer for the end of the run and record it in the report header. Ask
-nothing else up front unless a step is blocked.
+Record the platform and fix mode in the report header. Ask nothing else up front
+unless a step is blocked.
 
 ## Step 1: Prepare
 
