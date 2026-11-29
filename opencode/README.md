@@ -5,10 +5,11 @@ repository on the machine, the Repowise MCP tools. Repowise indexes a
 repository locally (dependency graph, git history signals, code health, dead
 code, docs) and answers from that index instead of repeated greps.
 
-The agent guidance that tells a session to use that index lives in
-[`AGENTS.md`](../AGENTS.md) at the repository root, which the restore steps
-below symlink into every harness. Nothing here contains keys, and the index
-itself never belongs in git.
+The agent guidance that tells a session to use that index lives in the
+repository's [`AGENTS.md`](../AGENTS.md) (the Repowise block). The generic rules
+in [`global/`](../global/MANIFEST.md) reach every harness through the installer
+that step 3 runs. Nothing here contains keys, and the index itself never belongs
+in git.
 
 ## Files
 
@@ -33,9 +34,10 @@ repowise --version              # 0.62.0 is the version this config was written 
 #    local binary, so it works without PATH:
 repowise agents add --target=opencode --yes
 
-# 3. Link the shared guidance into OpenCode (see "Setup and sync" in
-#    AGENTS.md for the other harnesses):
-ln -sfn ~/agents/AGENTS.md ~/.config/opencode/AGENTS.md
+# 3. Write the shared guidance into OpenCode and every other harness (see
+#    "Setup and sync" in AGENTS.md). The installer writes a generated copy of
+#    global/AGENTS.md to ~/.config/opencode/AGENTS.md:
+bash ~/agents/scripts/install-agent-rules.sh
 
 # 4. Restart OpenCode; MCP servers load only at startup.
 ```

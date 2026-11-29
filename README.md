@@ -10,7 +10,18 @@ The agents/ directory contains custom subagent prompts for reuse across projects
 
 `claude/settings.json` mirrors `~/.claude/settings.json`, including `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` as the default for subagents without their own model. Restore it by copying it to `~/.claude/settings.json`.
 
-Per-agent model routing (Plan on Opus; general-purpose and claude on Sonnet; Explore, web-fetch, claude-code-guide and statusline-setup on Haiku) lives in `AGENTS.md`, which reaches Claude through the `~/.claude/CLAUDE.md` symlink described there.
+Per-agent model routing (Plan on Opus; general-purpose and claude on Sonnet; Explore, web-fetch, claude-code-guide and statusline-setup on Haiku) lives in [`global/claude.md`](global/claude.md). The installer imports it into `~/.claude/CLAUDE.md`.
+
+## Agent rules
+
+Generic rules live in [`global/`](global/MANIFEST.md). One installer writes them into each harness's home directory and links the skills in `skills/`:
+
+```bash
+bash ~/agents/scripts/install-agent-rules.sh           # write the rules and link the skills
+bash ~/agents/scripts/install-agent-rules.sh --check   # exit 1 when anything is stale
+```
+
+Run it from the main clone on each machine after pulling, and again after any change under `global/`. Git Bash on Windows, WSL, Linux and macOS all work. Machine facts go in `~/.config/agent-rules/local.md`, which stays out of git. Test the installer in a sandbox home with `bash scripts/test-install-agent-rules.sh`.
 
 ## Reusable skills
 
@@ -26,16 +37,7 @@ Per-agent model routing (Plan on Opus; general-purpose and claude on Sonnet; Exp
   finding in a markdown report as it goes. It then points to the report, or hands
   it to a fix subagent in a model you pick.
 
-Link a skill into a harness so it is discovered (symlink, so `git pull` updates it):
-
-```bash
-mkdir -p ~/.config/opencode/skills ~/.claude/skills ~/.agents/skills
-for skill in wave-orchestrator platform-bugbash; do
-  ln -sfn ~/agents/skills/$skill ~/.config/opencode/skills/$skill
-  ln -sfn ~/agents/skills/$skill ~/.claude/skills/$skill
-  ln -sfn ~/agents/skills/$skill ~/.agents/skills/$skill
-done
-```
+The installer links each skill into `~/.config/opencode/skills`, `~/.claude/skills` and `~/.agents/skills`, so `git pull` updates them. On Windows the links are directory junctions, which need no admin rights.
 
 ## Pi configuration
 
@@ -49,7 +51,7 @@ External skills installed outside this repository are pinned in `EXTERNAL_SKILLS
 
 ## OpenCode and Repowise
 
-`opencode/` holds the user-scope OpenCode MCP entry for [Repowise](https://docs.repowise.dev), so every repository on the machine can query a local index instead of grepping. The agent guidance that goes with it lives in `AGENTS.md` above and reaches every harness through the symlinks below. Install, restore and upgrade steps: [`opencode/README.md`](opencode/README.md).
+`opencode/` holds the user-scope OpenCode MCP entry for [Repowise](https://docs.repowise.dev), so every repository on the machine can query a local index instead of grepping. The Repowise guidance lives in the repository's `AGENTS.md`, and the installer writes the generic rules into each harness. Install, restore and upgrade steps: [`opencode/README.md`](opencode/README.md).
 
 ## Cursor worker daemon (macOS)
 

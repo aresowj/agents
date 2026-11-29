@@ -13,7 +13,7 @@ branches, and merge them into `main` wave by wave.
 
 - **One model chain for workers.** `run-worker`'s default fallback chain
   (OpenCode free DeepSeek Flash, then OpenCode Go DeepSeek Flash, then DeepSeek
-  direct Flash; see "Model fallback rule" in `AGENTS.md`). Do not set
+  direct Flash; see "Headless OpenCode workers" in the global `AGENTS.md`). Do not set
   `OPENCODE_WORKER_MODEL`, do not pass `--model`, and do not spawn subagents,
   reviewers, or helper agents for this workflow. The orchestrator
   also verifies, merges, and fixes scheduling itself.
