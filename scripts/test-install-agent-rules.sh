@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Sandbox test for scripts/install-agent-rules.sh. The installer runs from a copy of
-# global/ and skills/ against temporary homes, so no real home directory is touched.
+# Sandbox tests for scripts/install-agent-rules.sh and scripts/check-global-rules.sh.
+# The installer runs from a copy of global/ and skills/ against temporary homes, so no
+# real home directory is touched.
 #
 # Usage: bash scripts/test-install-agent-rules.sh
 
@@ -135,4 +136,16 @@ HOME="$HOME4" bash "$COPY/scripts/install-agent-rules.sh" >/dev/null 2>&1 && fai
 HOME="$HOME4" bash "$COPY/scripts/install-agent-rules.sh" --check >/dev/null 2>&1 && fail "--check passed with a directory in the way"
 pass "a directory in place of a generated file is refused"
 
-echo "all install-agent-rules tests passed"
+# 12. The global guard catches machine names, user names and absolute paths in any letter
+#     case, and passes ordinary prose and URLs.
+GUARD="$REPO/scripts/check-global-rules.sh"
+PROBE="$SB/probe.md"
+for bad in 'Local model on Kagami' 'Areso notes' 'KAGAMI host' 'see /c/users/bob' 'mount /mnt/c here' 'drive D:/ root' 'path C:\Users\x' '\\wsl$\Ubuntu' '/home/x/y'; do
+  printf '%s\n' "$bad" >"$PROBE"
+  bash "$GUARD" "$PROBE" >/dev/null 2>&1 && fail "guard missed: $bad"
+done
+printf '%s\n' 'Read https://example.com/docs and keep it short.' >"$PROBE"
+bash "$GUARD" "$PROBE" >/dev/null 2>&1 || fail "guard flagged ordinary prose"
+pass "the global guard catches names and paths in any letter case, and passes prose and URLs"
+
+echo "all install-agent-rules and guard tests passed"

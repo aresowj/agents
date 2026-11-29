@@ -6,11 +6,12 @@
 
 set -euo pipefail
 
-PATTERN='kagami|areso|aresowj|wsl\.localhost|wsl\$|/home/|/Users/|/mnt/[a-z]/|/root/|\\Users\\|[A-Za-z]:\\|[A-Za-z]:/[A-Za-z]|~/agents|worktrees|\.pi/auth'
+# Matching ignores letter case, so 'Kagami' and '/c/users/...' are caught too.
+PATTERN='kagami|areso|aresowj|wsl\.localhost|wsl\$|/home/|/Users/|/mnt/[a-z](/|$|[^a-z])|/root/|\\Users\\|[A-Za-z]:\\|[A-Za-z]:/([^/]|$)|~/agents|worktrees|\.pi/auth'
 
 status=0
 for file in "$@"; do
-  if grep -nE "$PATTERN" "$file"; then
+  if grep -niE "$PATTERN" "$file"; then
     status=1
   fi
 done

@@ -39,7 +39,7 @@ bash ~/agents/scripts/install-worker-link.sh           # put run-worker on PATH
 - The installer writes generated copies and imports, not symlinks into a clone, so a view never points into another machine's home. Do not hand-edit a view; edit `global/` or the local overlay.
 - Machine facts (hostnames, local model routing, paths) go in `~/.config/agent-rules/local.md`, which stays out of git. See [`global/MANIFEST.md`](global/MANIFEST.md).
 - Run the installer from the main clone. It refuses a linked worktree.
-- Shell scripts must keep LF line endings on Windows; `.gitattributes` sets that for `*.sh`.
+- Shell scripts must keep LF line endings on Windows. `.gitattributes` sets that for every new checkout. A clone made before that change keeps CRLF copies of its `scripts/*.sh` files. If `git status` is clean there, run `git ls-files -- 'scripts/*.sh' | xargs rm -f && git checkout -- scripts/` once; the deleted files are tracked, so the checkout writes them back with LF.
 
 ## Keeping agent definitions in sync
 
