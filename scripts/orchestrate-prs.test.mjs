@@ -2482,3 +2482,142 @@ describe('GitHub-backed PR discovery & dag prNumber', () => {
     }
   });
 });
+describe('Concurrent fix workers', () => {
+  it('starts fixing 2 PRs with CHANGES_REQUESTED concurrently when concurrency >= 2', async () => {
+    const dir = await makeTempDir();
+    const timeoutMs = 20000;
+    const timers = new Set();
+    try {
+      const dag = validateDag([
+        { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+        { id: 'pr-2', branch: 'feat/2', dependsOn: [] },
+      ]);
+      const { slices } = extractPlanSectionsFromMarkdown(
+        '# Plan\n\n## pr-1\nOne.\n\n## pr-2\nTwo.\n',
+        ['pr-1', 'pr-2'],
+      );
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'concurrent-fix', repo: 'demo' });
+      for (const [id, prNumber, headSha] of [['pr-1', 601, 'sha-1'], ['pr-2', 602, 'sha-2']]) {
+        initial.prs[id].status = 'awaiting_review';
+        initial.prs[id].prNumber = prNumber;
+        initial.prs[id].headSha = headSha;
+      }
+      await stateStore.saveInitial(initial);
+
+      const branchOf = { 601: 'feat/1', 602: 'feat/2' };
+      const shas = { 'feat/1': 'sha-1', 'feat/2': 'sha-2' };
+      const started = [];
+      let pass = 1;
+      let releaseGate;
+      const gate = new Promise((r) => {
+        releaseGate = r;
+      });
+      const failAfterMs = (ms, message) =>
+        new Promise((_, reject) => {
+          const t = setTimeout(() => {
+            timers.delete(t);
+            reject(new Error(message));
+          }, ms);
+          timers.add(t);
+        });
+
+      const runPromise = runOrchestrator({
+        opts: {
+          slug: 'concurrent-fix',
+          concurrency: 2,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async ({ pr }) => {
+            const fresh = path.join(dir, 'wt', pr.id);
+            await fsp.mkdir(fresh, { recursive: true });
+            return { worktreePath: fresh, baseBranch: 'main', baseRef: 'origin/main', existed: false };
+          },
+          runOpenCodeWorker: async ({ prId, prompt }) => {
+            assert.match(prompt, /Blocking Review Feedback/);
+            started.push(prId);
+            if (started.length >= 2) {
+              releaseGate();
+            }
+            // Prove overlap: the first worker stays in-flight until the second starts.
+            await Promise.race([
+              gate,
+              failAfterMs(5000, `fix worker for ${prId} started alone; fix workers are not concurrent`),
+            ]);
+            pass = 2;
+            shas[prId === 'pr-1' ? 'feat/1' : 'feat/2'] = `sha-fix-${prId}`;
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async (_root, branch) => ({
+            number: branch === 'feat/1' ? 601 : 602,
+            headRefOid: shas[branch],
+            isDraft: false,
+          }),
+          fetchPrReviews: async (_root, prNumber) => [
+            pass === 1
+              ? {
+                  id: 5000 + prNumber,
+                  commit_id: shas[branchOf[prNumber]],
+                  state: 'CHANGES_REQUESTED',
+                  body: 'Fix it',
+                  user: { login: 'bot' },
+                  submitted_at: '2026-01-01T00:01:00Z',
+                }
+              : {
+                  id: 6000 + prNumber,
+                  commit_id: shas[branchOf[prNumber]],
+                  state: 'APPROVED',
+                  body: 'LGTM',
+                  user: { login: 'reviewer' },
+                  submitted_at: '2026-01-01T00:06:00Z',
+                },
+          ],
+          fetchPrReviewComments: async () => [],
+          fetchPrDiff: async () => '+fix\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      const { state } = await Promise.race([
+        runPromise,
+        failAfterMs(timeoutMs, 'orchestrator did not finish; fix workers likely ran sequentially'),
+      ]);
+
+      assert.deepEqual([...started].sort(), ['pr-1', 'pr-2']);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+      assert.equal(state.prs['pr-2'].status, 'ready_to_merge');
+    } finally {
+      for (const t of timers) {
+        clearTimeout(t);
+      }
+      timers.clear();
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

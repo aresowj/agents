@@ -2417,7 +2417,10 @@ export async function runOrchestrator({
       activeWorkers.delete(pr.id);
     });
     activeWorkers.set(pr.id, promise);
-    return promise;
+    // Fire-and-forget: do not return the promise, so pollAwaitingReviewPrs()
+    // moves on to other PRs instead of awaiting this fix worker (mirrors
+    // dispatchReadyPrs for implement workers; runFixFlow already records its
+    // own failures via markBlocked).
   }
 
   async function pollAwaitingReviewPrs() {
