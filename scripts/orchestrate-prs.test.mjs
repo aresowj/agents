@@ -25,8 +25,10 @@ import {
   formatCiFailureFeedback,
   fetchAnyPrForBranch,
   fetchPrByNumber,
+  assertPrModels,
   formatStatusTable,
   getReadyPrs,
+  resolvePrModel,
   loadPlanSlices,
   markPrReady,
   mergePr,
@@ -1807,6 +1809,8 @@ describe('Opt-in --auto-merge', () => {
         dagPath,
         '--state-root',
         path.join(dir, 'state-root'),
+        '--model',
+        'openrouter/test/model',
         '--auto-merge',
         '--dry-run',
       ]);
@@ -2612,6 +2616,224 @@ describe('Concurrent fix workers', () => {
       assert.deepEqual([...started].sort(), ['pr-1', 'pr-2']);
       assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
       assert.equal(state.prs['pr-2'].status, 'ready_to_merge');
+    } finally {
+      for (const t of timers) {
+        clearTimeout(t);
+      }
+      timers.clear();
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+describe('Required model per PR (no silent default)', () => {
+  it('throws with the missing PR IDs when neither DAG nor --model provides one', () => {
+    const dag = validateDag([
+      { id: 'PR-1', branch: 'feat/1', dependsOn: [], model: 'openrouter/a/m' },
+      { id: 'PR-2', branch: 'feat/2', dependsOn: [] },
+      { id: 'PR-3', branch: 'feat/3', dependsOn: [], model: 'openrouter/b/m' },
+      { id: 'PR-4', branch: 'feat/4', dependsOn: [] },
+    ]);
+
+    assert.throws(() => assertPrModels(dag, ''), /Missing model for PR\(s\): PR-2, PR-4/);
+    assert.throws(() => assertPrModels(dag, undefined), /Missing model for PR\(s\): PR-2, PR-4/);
+
+    // Global --model satisfies every PR without its own.
+    assertPrModels(dag, 'openrouter/global/m');
+
+    // Per-PR model takes precedence over the global --model.
+    assert.equal(resolvePrModel(dag.find((p) => p.id === 'PR-1'), 'openrouter/global/m'), 'openrouter/a/m');
+    assert.equal(resolvePrModel(dag.find((p) => p.id === 'PR-2'), 'openrouter/global/m'), 'openrouter/global/m');
+    assert.equal(resolvePrModel(dag.find((p) => p.id === 'PR-4'), 'openrouter/global/m'), 'openrouter/global/m');
+    assert.equal(resolvePrModel(dag.find((p) => p.id === 'PR-4'), ''), '');
+  });
+
+  it('fails --dry-run without a model but still allows --status', async () => {
+    const dir = await makeTempDir();
+    try {
+      const planPath = path.join(dir, 'plan.md');
+      await fsp.writeFile(planPath, '# Plan\n\n## pr-1\nWork.\n');
+      const dagPath = path.join(dir, 'dag.json');
+      await fsp.writeFile(dagPath, JSON.stringify([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]));
+      const stateRoot = path.join(dir, 'state-root');
+
+      // --dry-run without any model: fail fast with the missing PR IDs.
+      await assert.rejects(
+        () =>
+          execFileAsync(process.execPath, [
+            SCRIPT_PATH,
+            '--slug',
+            'no-model',
+            '--plan',
+            planPath,
+            '--dag',
+            dagPath,
+            '--state-root',
+            stateRoot,
+            '--dry-run',
+          ]),
+        /Missing model for PR\(s\): pr-1/,
+      );
+
+      // --status needs no DAG and no model.
+      const repoDir = path.join(dir, 'my-repo');
+      await fsp.mkdir(repoDir, { recursive: true });
+      const statePath = path.join(stateRoot, 'my-repo', 'ok-slug', 'state.json');
+      const store = new StateStore(statePath);
+      await store.saveInitial({
+        version: 1,
+        slug: 'ok-slug',
+        repo: 'my-repo',
+        prs: {
+          'pr-1': { id: 'pr-1', status: 'ready_to_merge', prNumber: 7, reviewRounds: 0, branch: 'feat/1', headSha: 'abc', lastError: null },
+        },
+      });
+      const { stdout } = await execFileAsync(process.execPath, [
+        SCRIPT_PATH,
+        '--slug',
+        'ok-slug',
+        '--repo',
+        repoDir,
+        '--state-root',
+        stateRoot,
+        '--status',
+      ]);
+      assert.match(stdout, /Slug: ok-slug/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Polling continues while fix workers run', () => {
+  it('a third PR reaches ready_to_merge while two fix workers are still active', async () => {
+    const dir = await makeTempDir();
+    const timeoutMs = 20000;
+    const timers = new Set();
+    try {
+      const dag = validateDag([
+        { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+        { id: 'pr-2', branch: 'feat/2', dependsOn: [] },
+        { id: 'pr-3', branch: 'feat/3', dependsOn: [] },
+      ]);
+      const { slices } = extractPlanSectionsFromMarkdown(
+        '# Plan\n\n## pr-1\nOne.\n\n## pr-2\nTwo.\n\n## pr-3\nThree.\n',
+        ['pr-1', 'pr-2', 'pr-3'],
+      );
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'poll-during-fix', repo: 'demo' });
+      const setup = { 'pr-1': [701, 'sha-1'], 'pr-2': [702, 'sha-2'], 'pr-3': [703, 'sha-3'] };
+      for (const [id, [prNumber, headSha]] of Object.entries(setup)) {
+        initial.prs[id].status = 'awaiting_review';
+        initial.prs[id].prNumber = prNumber;
+        initial.prs[id].headSha = headSha;
+      }
+      await stateStore.saveInitial(initial);
+
+      const branchOf = { 701: 'feat/1', 702: 'feat/2', 703: 'feat/3' };
+      const shas = { 'feat/1': 'sha-1', 'feat/2': 'sha-2', 'feat/3': 'sha-3' };
+      const workersDone = [];
+      let pass = 1;
+      const failAfterMs = (ms, message) =>
+        new Promise((_, reject) => {
+          const t = setTimeout(() => {
+            timers.delete(t);
+            reject(new Error(message));
+          }, ms);
+          timers.add(t);
+        });
+
+      const runPromise = runOrchestrator({
+        opts: {
+          slug: 'poll-during-fix',
+          concurrency: 2,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async ({ pr }) => {
+            const fresh = path.join(dir, 'wt', pr.id);
+            await fsp.mkdir(fresh, { recursive: true });
+            return { worktreePath: fresh, baseBranch: 'main', baseRef: 'origin/main', existed: false };
+          },
+          runOpenCodeWorker: async ({ prId, prompt }) => {
+            assert.match(prompt, /Blocking Review Feedback/);
+            // Stay in-flight until the poll loop has moved pr-3 to
+            // ready_to_merge without waiting for us.
+            const deadline = Date.now() + 10000;
+            while (stateStore.getSnapshot().prs['pr-3'].status !== 'ready_to_merge') {
+              if (Date.now() > deadline) {
+                throw new Error(`polling stalled while fix worker for ${prId} active`);
+              }
+              await new Promise((r) => setTimeout(r, 10));
+            }
+            pass = 2;
+            shas[prId === 'pr-1' ? 'feat/1' : 'feat/2'] = `sha-fix-${prId}`;
+            workersDone.push(prId);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async (_root, branch) => ({
+            number: branch === 'feat/1' ? 701 : branch === 'feat/2' ? 702 : 703,
+            headRefOid: shas[branch],
+            isDraft: false,
+          }),
+          fetchPrReviews: async (_root, prNumber) => [
+            prNumber === 703 || pass === 2
+              ? {
+                  id: 7000 + prNumber,
+                  commit_id: shas[branchOf[prNumber]],
+                  state: 'APPROVED',
+                  body: 'LGTM',
+                  user: { login: 'reviewer' },
+                  submitted_at: '2026-01-01T00:06:00Z',
+                }
+              : {
+                  id: 7000 + prNumber,
+                  commit_id: shas[branchOf[prNumber]],
+                  state: 'CHANGES_REQUESTED',
+                  body: 'Fix it',
+                  user: { login: 'bot' },
+                  submitted_at: '2026-01-01T00:01:00Z',
+                },
+          ],
+          fetchPrReviewComments: async () => [],
+          fetchPrDiff: async () => '+fix\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      const { state } = await Promise.race([
+        runPromise,
+        failAfterMs(timeoutMs, 'orchestrator did not finish; polling likely blocked on fix workers'),
+      ]);
+
+      assert.deepEqual([...workersDone].sort(), ['pr-1', 'pr-2']);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+      assert.equal(state.prs['pr-2'].status, 'ready_to_merge');
+      assert.equal(state.prs['pr-3'].status, 'ready_to_merge');
     } finally {
       for (const t of timers) {
         clearTimeout(t);

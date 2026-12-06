@@ -36,7 +36,7 @@
  *                              to --max-steps when unset)
  *   --timeout-sec <n>          Per-worker child-process timeout in seconds (default: 1800;
  *                              the runaway-loop safety cap when steps are uncapped)
- *   --model <provider/model>   Default model when a DAG entry omits `model`
+ *   --model <provider/model>   Default model (required unless every DAG entry sets `"model"`)
  *   --effort <level>           Default reasoning effort when a DAG entry omits `effort`
  *   --workflow <file|none>     Review workflow filename (default: on-demand-pr-review.yml;
  *                              auto-disabled if absent in target repo, or pass "none")
@@ -186,7 +186,7 @@ export function printUsage(stream = process.stdout) {
       `  --max-fix-steps <n>        Fix-worker steps cap (default: ${DEFAULT_MAX_FIX_STEPS} = uncapped, falls back to --max-steps when unset)`,
       `  --timeout-sec <n>          Per-worker timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC})`,
       '  --repo <path>              Target git repository (default: current directory)',
-      '  --model <provider/model>   Default model when DAG node omits model',
+      '  --model <provider/model>   Default model (required unless every DAG node sets model)',
       '  --effort <level>           Default effort when DAG node omits effort',
       `  --workflow <file>          Review workflow filename (default: ${DEFAULT_WORKFLOW})`,
       '  --keep-draft               Keep PRs as draft (skip automatic `gh pr ready`; waives non-draft gate)',
@@ -310,6 +310,19 @@ export function parseCliArgs(argv) {
 }
 
 // ---------------------------------------------------------------------------
+export function resolvePrModel(pr, globalModel) {
+  return pr.model || globalModel || '';
+}
+
+export function assertPrModels(dag, globalModel) {
+  const missing = dag.filter((pr) => !resolvePrModel(pr, globalModel)).map((pr) => pr.id);
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing model for PR(s): ${missing.join(', ')}. Pass --model <provider/model> or set "model" on each DAG entry.`,
+    );
+  }
+}
+
 // DAG Validation & Wave Scheduling
 // ---------------------------------------------------------------------------
 
@@ -2842,6 +2855,8 @@ async function main(argv = process.argv.slice(2)) {
     opts.plan,
     dag.map((pr) => pr.id),
   );
+
+  assertPrModels(dag, opts.model);
 
   if (opts.dryRun) {
     process.stdout.write(formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }));
