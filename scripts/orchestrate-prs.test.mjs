@@ -25,6 +25,7 @@ import {
   formatCiFailureFeedback,
   fetchAnyPrForBranch,
   fetchPrByNumber,
+  isRecoverableMergeError,
   assertPrModels,
   formatStatusTable,
   getReadyPrs,
@@ -1793,6 +1794,12 @@ describe('Opt-in --auto-merge', () => {
       () => parseCliArgs([...base, '--merge-method', 'fast-forward']),
       /Invalid --merge-method/i,
     );
+
+    const rebaseDefaults = parseCliArgs(base);
+    assert.equal(rebaseDefaults.maxRebaseRounds, 2);
+    assert.equal(parseCliArgs([...base, '--max-rebase-rounds', '0']).maxRebaseRounds, 0);
+    assert.throws(() => parseCliArgs([...base, '--max-rebase-rounds=-1']), /Invalid --max-rebase-rounds/i);
+    assert.throws(() => parseCliArgs([...base, '--max-rebase-rounds', 'abc']), /Invalid --max-rebase-rounds/i);
   });
 
   it('shows autoMerge settings in the --dry-run header without merging', async () => {
@@ -2924,6 +2931,538 @@ describe('Default plan/dag in the per-slug state dir', () => {
 
       assert.match(stdout, /Wave 1: pr-9/);
       assert.doesNotMatch(stdout, /pr-ignored/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+describe('Automatic rebase and conflict recovery', () => {
+  it('clean-rebases a BEHIND PR with --force-with-lease and returns to awaiting_review without opencode', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+      const initial = reconcileStateOnResume(null, dag, { slug: 'clean-rebase', repo: 'demo' });
+      initial.prs['pr-1'].status = 'ready_to_merge';
+      initial.prs['pr-1'].prNumber = 701;
+      initial.prs['pr-1'].headSha = 'sha-old';
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      const workerCalls = [];
+      const mergeCalls = [];
+      const gitCalls = [];
+      let head = 'sha-old';
+      let mergeabilityCalls = 0;
+      let merged = false;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'clean-rebase',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('worktree already exists; must not re-prepare');
+          },
+          runOpenCodeWorker: async ({ prId }) => {
+            workerCalls.push(prId);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 701, headRefOid: head, isDraft: false }),
+          fetchPrReviews: async () => [
+            {
+              id: 8001,
+              commit_id: head,
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => (merged ? 'MERGED' : 'OPEN'),
+          fetchPrMergeability: async () => {
+            mergeabilityCalls += 1;
+            return mergeabilityCalls <= 1
+              ? { mergeable: 'MERGEABLE', mergeStateStatus: 'BEHIND' }
+              : { mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' };
+          },
+          execGit: async (gitArgs, cwd) => {
+            gitCalls.push({ gitArgs, cwd });
+            const [cmd, ...rest] = gitArgs;
+            if (cmd === 'fetch') {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            if (cmd === 'rebase' && rest[0] === '--abort') {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            if (cmd === 'rebase') {
+              head = 'sha-new';
+              return { code: 0, stdout: 'Successfully rebased', stderr: '' };
+            }
+            if (cmd === 'rev-parse') {
+              return { code: 0, stdout: `${head}\n`, stderr: '' };
+            }
+            if (cmd === 'push') {
+              assert.ok(gitArgs.includes('--force-with-lease'), 'rebase push must use --force-with-lease');
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            throw new Error(`unexpected git call: ${gitArgs.join(' ')}`);
+          },
+          mergePr: async (_root, prNumber, method) => {
+            mergeCalls.push({ prNumber, method });
+            merged = true;
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.deepEqual(workerCalls, []);
+      assert.equal(mergeCalls.length, 1);
+      const rebaseIdx = gitCalls.findIndex((c) => c.gitArgs[0] === 'rebase' && c.gitArgs[1] !== '--abort');
+      const pushIdx = gitCalls.findIndex((c) => c.gitArgs[0] === 'push');
+      assert.ok(rebaseIdx >= 0 && pushIdx > rebaseIdx, 'rebase must precede the push');
+      assert.ok(!gitCalls.some((c) => c.gitArgs[0] === 'rebase' && c.gitArgs[1] === '--abort'), 'no abort on a clean rebase');
+      assert.equal(state.prs['pr-1'].status, 'merged');
+      assert.equal(state.prs['pr-1'].headSha, 'sha-new');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts a conflicting rebase, queues resolver workers within concurrency, and merges on new heads', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([
+        { id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' },
+        { id: 'pr-2', branch: 'feat/2', dependsOn: [], base: 'main' },
+      ]);
+      const { slices } = extractPlanSectionsFromMarkdown(
+        '# Plan\n\n## pr-1\nOne.\n\n## pr-2\nTwo.\n',
+        ['pr-1', 'pr-2'],
+      );
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'conflict-rebase', repo: 'demo' });
+      const setup = { 'pr-1': [701, 'sha-1'], 'pr-2': [702, 'sha-2'] };
+      for (const [id, [prNumber, headSha]] of Object.entries(setup)) {
+        initial.prs[id].status = 'ready_to_merge';
+        initial.prs[id].prNumber = prNumber;
+        initial.prs[id].headSha = headSha;
+        initial.prs[id].worktreePath = path.join(dir, 'wt', id);
+        await fsp.mkdir(initial.prs[id].worktreePath, { recursive: true });
+      }
+      await stateStore.saveInitial(initial);
+
+      const branchOfWt = { 'pr-1': 'feat/1', 'pr-2': 'feat/2' };
+      const heads = { 'feat/1': 'sha-1', 'feat/2': 'sha-2' };
+      const resolved = { 'feat/1': false, 'feat/2': false };
+      const workerCalls = [];
+      const workerPrompts = [];
+      const mergeCalls = [];
+      const gitCalls = [];
+      const mergedNumbers = new Set();
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'conflict-rebase',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 3,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('worktrees already exist; must not re-prepare');
+          },
+          runOpenCodeWorker: async ({ prId, prompt }) => {
+            workerCalls.push(prId);
+            workerPrompts.push(prompt);
+            const branch = branchOfWt[prId];
+            heads[branch] = `sha-fix-${prId}`;
+            resolved[branch] = true;
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async (_root, branch) => ({
+            number: branch === 'feat/1' ? 701 : 702,
+            headRefOid: heads[branch],
+            isDraft: false,
+          }),
+          fetchPrReviews: async (_root, prNumber) => {
+            const branch = prNumber === 701 ? 'feat/1' : 'feat/2';
+            return [
+              {
+                id: 8100 + prNumber,
+                commit_id: heads[branch],
+                state: 'APPROVED',
+                body: 'LGTM',
+                user: { login: 'reviewer' },
+                submitted_at: '2026-01-01T00:05:00Z',
+              },
+            ];
+          },
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async (_root, prNumber) => (mergedNumbers.has(prNumber) ? 'MERGED' : 'OPEN'),
+          fetchPrMergeability: async (_root, prNumber) => {
+            const branch = prNumber === 701 ? 'feat/1' : 'feat/2';
+            return resolved[branch]
+              ? { mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' }
+              : { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' };
+          },
+          execGit: async (gitArgs, cwd) => {
+            gitCalls.push({ gitArgs, cwd });
+            const [cmd, ...rest] = gitArgs;
+            if (cmd === 'fetch') {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            if (cmd === 'rebase' && rest[0] === '--abort') {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            if (cmd === 'rebase') {
+              return { code: 1, stdout: '', stderr: 'CONFLICT (content): Merge conflict in a.js' };
+            }
+            if (cmd === 'rev-parse') {
+              const id = path.basename(cwd);
+              return { code: 0, stdout: `${heads[branchOfWt[id]]}\n`, stderr: '' };
+            }
+            if (cmd === 'push') {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            throw new Error(`unexpected git call: ${gitArgs.join(' ')}`);
+          },
+          mergePr: async (_root, prNumber, method) => {
+            mergeCalls.push({ prNumber, method });
+            mergedNumbers.add(prNumber);
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      // pr-2's resolver waited for capacity (concurrency 1): strictly ordered.
+      assert.deepEqual(workerCalls, ['pr-1', 'pr-2']);
+      assert.ok(workerPrompts.every((p) => /force-with-lease/.test(p) && /rebase/.test(p)));
+      assert.ok(gitCalls.some((c) => c.gitArgs[0] === 'rebase' && c.gitArgs[1] === '--abort'), 'conflicts must be aborted');
+      assert.equal(state.prs['pr-1'].rebaseRounds, 1);
+      assert.equal(state.prs['pr-2'].rebaseRounds, 1);
+      assert.equal(state.prs['pr-1'].status, 'merged');
+      assert.equal(state.prs['pr-2'].status, 'merged');
+      assert.deepEqual(
+        mergeCalls.map((c) => c.prNumber).sort(),
+        [701, 702],
+      );
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks blocked when rebase rounds are exhausted', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+      const initial = reconcileStateOnResume(null, dag, { slug: 'exhaust-rounds', repo: 'demo' });
+      initial.prs['pr-1'].status = 'ready_to_merge';
+      initial.prs['pr-1'].prNumber = 701;
+      initial.prs['pr-1'].headSha = 'sha-old';
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      let head = 'sha-old';
+      let workerCalls = 0;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'exhaust-rounds',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 1,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('worktree already exists; must not re-prepare');
+          },
+          runOpenCodeWorker: async () => {
+            workerCalls += 1;
+            head = 'sha-r1';
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 701, headRefOid: head, isDraft: false }),
+          fetchPrReviews: async () => [
+            { id: 8201, commit_id: head, state: 'APPROVED', body: 'LGTM', user: { login: 'reviewer' }, submitted_at: '2026-01-01T00:05:00Z' },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          fetchPrMergeability: async () => ({ mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+          execGit: async (gitArgs) => {
+            const [cmd, ...rest] = gitArgs;
+            if (cmd === 'fetch' || (cmd === 'rebase' && rest[0] === '--abort')) {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            if (cmd === 'rebase') {
+              return { code: 1, stdout: '', stderr: 'CONFLICT (content): Merge conflict' };
+            }
+            if (cmd === 'rev-parse') {
+              return { code: 0, stdout: `${head}\n`, stderr: '' };
+            }
+            if (cmd === 'push') {
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            throw new Error(`unexpected git call: ${gitArgs.join(' ')}`);
+          },
+          mergePr: async () => {
+            throw new Error('merge must never be attempted while CONFLICTING');
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.equal(workerCalls, 1);
+      assert.equal(state.prs['pr-1'].rebaseRounds, 1);
+      assert.equal(state.prs['pr-1'].status, 'blocked');
+      assert.match(state.prs['pr-1'].lastError, /Exhausted max rebase rounds/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks blocked immediately on non-recoverable merge errors and on disabled resolvers', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+      const initial = reconcileStateOnResume(null, dag, { slug: 'merge-denied', repo: 'demo' });
+      initial.prs['pr-1'].status = 'ready_to_merge';
+      initial.prs['pr-1'].prNumber = 701;
+      initial.prs['pr-1'].headSha = 'sha-old';
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      const gitCalls = [];
+      const workerCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'merge-denied',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 0,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('no recovery expected for a permission error');
+          },
+          runOpenCodeWorker: async ({ prId }) => {
+            workerCalls.push(prId);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 701, headRefOid: 'sha-old', isDraft: false }),
+          fetchPrReviews: async () => [
+            { id: 8301, commit_id: 'sha-old', state: 'APPROVED', body: 'LGTM', user: { login: 'reviewer' }, submitted_at: '2026-01-01T00:05:00Z' },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          fetchPrMergeability: async () => ({ mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN' }),
+          execGit: async (gitArgs, cwd) => {
+            gitCalls.push({ gitArgs, cwd });
+            return { code: 0, stdout: '', stderr: '' };
+          },
+          mergePr: async () => {
+            throw new Error('gh pr merge 701 failed: permission denied (403)');
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.deepEqual(workerCalls, []);
+      assert.deepEqual(gitCalls, []);
+      assert.equal(state.prs['pr-1'].status, 'blocked');
+      assert.match(state.prs['pr-1'].lastError, /permission denied/);
+
+      assert.equal(isRecoverableMergeError(new Error('Pull request is not mergeable')), true);
+      assert.equal(isRecoverableMergeError(new Error('permission denied (403)')), false);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks without spawning a resolver when --max-rebase-rounds is 0', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+      const initial = reconcileStateOnResume(null, dag, { slug: 'rebase-disabled', repo: 'demo' });
+      initial.prs['pr-1'].status = 'ready_to_merge';
+      initial.prs['pr-1'].prNumber = 701;
+      initial.prs['pr-1'].headSha = 'sha-old';
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      const workerCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'rebase-disabled',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 0,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('worktree already exists; must not re-prepare');
+          },
+          runOpenCodeWorker: async ({ prId }) => {
+            workerCalls.push(prId);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 701, headRefOid: 'sha-old', isDraft: false }),
+          fetchPrReviews: async () => [
+            { id: 8401, commit_id: 'sha-old', state: 'APPROVED', body: 'LGTM', user: { login: 'reviewer' }, submitted_at: '2026-01-01T00:05:00Z' },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          fetchPrMergeability: async () => ({ mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
+          execGit: async (gitArgs) => {
+            const [cmd, ...rest] = gitArgs;
+            if (cmd === 'fetch' || (cmd === 'rebase' && rest[0] === '--abort') || cmd === 'rebase') {
+              return cmd === 'rebase' && rest[0] !== '--abort'
+                ? { code: 1, stdout: '', stderr: 'CONFLICT (content): Merge conflict' }
+                : { code: 0, stdout: '', stderr: '' };
+            }
+            throw new Error(`unexpected git call: ${gitArgs.join(' ')}`);
+          },
+          mergePr: async () => {
+            throw new Error('merge must never be attempted while CONFLICTING');
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.deepEqual(workerCalls, []);
+      assert.equal(state.prs['pr-1'].status, 'blocked');
+      assert.match(state.prs['pr-1'].lastError, /disabled/);
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }

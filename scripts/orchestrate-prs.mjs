@@ -32,6 +32,7 @@
  *   --repo <path>              Target git repo path (default: cwd)
  *   --concurrency <n>          Max concurrent PR workers (default: 2)
  *   --max-review-rounds <n>    Max REQUEST_CHANGES fix rounds per PR (default: 3)
+ *   --max-rebase-rounds <n>    Max conflict-resolver worker rounds per PR (default: 2; 0 disables resolver workers)
  *   --poll-interval-sec <n>    GitHub review poll interval in seconds (default: 60)
  *   --max-steps <n>            OpenCode agents.build.steps cap (default: 0 = uncapped;
  *                              omit steps so OpenCode v2 never triggers its forced
@@ -75,7 +76,9 @@
  *   any active state -> blocked (on unrecoverable failure; --retry-blocked resets to pending)
  * Single-dependency PRs unlock once the parent reaches ready_to_merge (or merged);
  * multi-dependency PRs unlock only once all parents are merged.
- * With --auto-merge, a ready_to_merge PR is merged via `gh pr merge --<method> --delete-branch`;
+ * With --auto-merge, an unmergeable PR (CONFLICTING/BEHIND/DIRTY) is rebased onto its base first
+ * (clean rebase is zero-token; conflicts get a capped resolver worker); a ready_to_merge PR is merged
+ * via `gh pr merge --<method> --delete-branch`;
  * a failed merge marks the PR blocked (with the gh error) instead of retrying forever.
  */
 
@@ -92,6 +95,7 @@ const execFileAsync = promisify(execFile);
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_MAX_REVIEW_ROUNDS = 3;
+const DEFAULT_MAX_REBASE_ROUNDS = 2;
 const DEFAULT_POLL_INTERVAL_SEC = 60;
 const DEFAULT_MAX_STEPS = 0;
 const DEFAULT_MAX_FIX_STEPS = 0;
@@ -188,6 +192,7 @@ export function printUsage(stream = process.stdout) {
       'Options:',
       `  --concurrency <n>          Max parallel PRs (default: ${DEFAULT_CONCURRENCY})`,
       `  --max-review-rounds <n>    Max review-fix rounds per PR (default: ${DEFAULT_MAX_REVIEW_ROUNDS})`,
+      `  --max-rebase-rounds <n>    Max conflict-resolver rounds per PR (default: ${DEFAULT_MAX_REBASE_ROUNDS}; 0 disables resolver workers)`,
       `  --poll-interval-sec <n>    GitHub review poll interval in seconds (default: ${DEFAULT_POLL_INTERVAL_SEC})`,
       `  --max-steps <n>            OpenCode agents.build.steps cap (default: ${DEFAULT_MAX_STEPS} = uncapped; --timeout-sec is the safety cap)`,
       `  --max-fix-steps <n>        Fix-worker steps cap (default: ${DEFAULT_MAX_FIX_STEPS} = uncapped, falls back to --max-steps when unset)`,
@@ -220,6 +225,7 @@ export function parseCliArgs(argv) {
       repo: { type: 'string' },
       concurrency: { type: 'string', default: String(DEFAULT_CONCURRENCY) },
       'max-review-rounds': { type: 'string', default: String(DEFAULT_MAX_REVIEW_ROUNDS) },
+      'max-rebase-rounds': { type: 'string', default: String(DEFAULT_MAX_REBASE_ROUNDS) },
       'poll-interval-sec': { type: 'string', default: String(DEFAULT_POLL_INTERVAL_SEC) },
       'max-steps': { type: 'string', default: String(DEFAULT_MAX_STEPS) },
       'max-fix-steps': { type: 'string' },
@@ -274,6 +280,7 @@ export function parseCliArgs(argv) {
     repo: values.repo ? path.resolve(values.repo) : process.cwd(),
     concurrency: parsePositiveInt(values.concurrency, '--concurrency'),
     maxReviewRounds: parsePositiveInt(values['max-review-rounds'], '--max-review-rounds'),
+    maxRebaseRounds: parseNonNegativeInt(values['max-rebase-rounds'], '--max-rebase-rounds'),
     pollIntervalSec: parsePositiveInt(values['poll-interval-sec'], '--poll-interval-sec'),
     maxSteps,
     maxFixSteps,
@@ -817,6 +824,7 @@ export function createInitialPrState(pr) {
     headSha: null,
     worktreePath: null,
     reviewRounds: 0,
+    rebaseRounds: 0,
     triggeredReviewSha: null,
     lastError: null,
     startedAt: null,
@@ -856,6 +864,9 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     if (pr.prNumber !== undefined) {
       existing.prNumber = pr.prNumber;
     }
+    if (typeof existing.rebaseRounds !== 'number') {
+      existing.rebaseRounds = 0;
+    }
 
     // Backwards-compatible resume: map legacy state names to the new lifecycle.
     if (existing.status === 'running') {
@@ -894,6 +905,7 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     } else if (existing.status === 'blocked' && retryBlocked) {
       existing.status = 'pending';
       existing.reviewRounds = 0;
+      existing.rebaseRounds = 0;
       existing.lastError = null;
       existing.finishedAt = null;
       existing.mergeAttempted = false;
@@ -1825,6 +1837,63 @@ export function formatBlockingReviewFeedback(blockingReviews, commentsByReviewId
     .join('\n\n');
 }
 
+export async function fetchPrMergeability(repoRoot, prNumber) {
+  const res = await runCmd(
+    'gh',
+    ['pr', 'view', String(prNumber), '--json', 'mergeable,mergeStateStatus'],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh pr view ${prNumber} mergeability failed: ${res.stderr.trim()}`);
+  }
+  try {
+    return JSON.parse(res.stdout || 'null');
+  } catch {
+    return null;
+  }
+}
+
+const RECOVERABLE_MERGE_PATTERNS = [
+  /not mergeable/i,
+  /merge conflict/i,
+  /conflicting/i,
+  /out[ -]?of[ -]?date/i,
+  /\bbehind\b/i,
+  /\bdirty\b/i,
+];
+
+export function isRecoverableMergeError(err) {
+  const msg = String(err?.message ?? err ?? '');
+  return RECOVERABLE_MERGE_PATTERNS.some((re) => re.test(msg));
+}
+
+export function classifyUnmergeable(info) {
+  if (!info || typeof info !== 'object') {
+    return null;
+  }
+  if (String(info.mergeable || '').toUpperCase() === 'CONFLICTING') {
+    return 'conflict';
+  }
+  const state = String(info.mergeStateStatus || '').toUpperCase();
+  if (state === 'BEHIND' || state === 'DIRTY') {
+    return 'behind';
+  }
+  return null;
+}
+
+export function buildRebasePrompt({ pr, prNumber, baseBranch, ownNotePath, round, maxRounds }) {
+  return [
+    `You are resolving merge conflicts for PR #${prNumber} ("${pr.id}", branch "${pr.branch}") so it can rebase onto "origin/${baseBranch}" (conflict-resolution round ${round}/${maxRounds}).`,
+    '',
+    '## Instructions',
+    `1. Run \`git fetch origin && git rebase origin/${baseBranch}\` and resolve ALL merge conflicts, preserving both the \`origin/${baseBranch}\` changes and this PR's intent. Do not drop either side's changes; do not rename or move files outside this PR's scope.`,
+    "2. Re-run the PR's targeted tests/typecheck and ensure everything passes.",
+    `3. Push the rebased branch with \`git push --force-with-lease origin ${pr.branch}\`.`,
+    `4. If the PR's public interfaces changed, update the brief (<15 lines) handoff note at: ${ownNotePath}`,
+  ].join('\n');
+}
+
+
 export function buildWorkflowDispatchArgs(workflow, branch, prNumber) {
   const args = ['workflow', 'run', workflow];
   if (branch) {
@@ -1952,7 +2021,7 @@ function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }
     `Repo:          ${repoInfo.root} (${repoInfo.name})`,
     `State dir:     ${stateDir}`,
     `Worktree root: ${opts.worktreeRoot}`,
-    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} maxRebaseRounds=${opts.maxRebaseRounds ?? DEFAULT_MAX_REBASE_ROUNDS} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
     '',
     'Execution Waves:',
   ];
@@ -2060,6 +2129,8 @@ export async function runOrchestrator({
   const doMerge = deps.mergePr || mergePr;
   const findPrForBranch = deps.fetchAnyPrForBranch || fetchAnyPrForBranch;
   const getPrByNumber = deps.fetchPrByNumber || fetchPrByNumber;
+  const getPrMergeability = deps.fetchPrMergeability || fetchPrMergeability;
+  const execGit = deps.execGit || ((gitArgs, cwd) => runCmd('git', gitArgs, { cwd }));
   const getPrChecks = deps.fetchPrChecks || fetchPrChecks;
   const hasCommitsAhead =
     deps.hasCommitsAhead ||
@@ -2567,6 +2638,246 @@ export async function runOrchestrator({
     }
   }
 
+  // Ensure the PR has a worktree on disk for git recovery, re-creating it
+  // via prepareWorktree when missing (same as the fix flow).
+  async function ensurePrWorktree(pr) {
+    const snap = stateStore.getSnapshot();
+    let worktreePath = snap.prs[pr.id]?.worktreePath;
+    if (!worktreePath || !fs.existsSync(worktreePath)) {
+      log('info', pr.id, `Worktree missing at ${worktreePath || '(unset)'}; re-creating for rebase recovery`);
+      const prepared = await prepareWt({
+        repoRoot: repoInfo.root,
+        repoName: repoInfo.name,
+        slug: opts.slug,
+        pr,
+        dagById,
+        worktreeRoot: opts.worktreeRoot,
+        gitMutex,
+      });
+      worktreePath = prepared.worktreePath;
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.worktreePath = worktreePath;
+        p.updatedAt = new Date().toISOString();
+      });
+    }
+    return worktreePath;
+  }
+
+  async function fetchOriginUnderLock() {
+    const res = await gitMutex.withLock(async () => execGit(['fetch', 'origin', '--prune'], repoInfo.root));
+    if (res.code !== 0) {
+      throw new BlockedError(`git fetch origin failed: ${(res.stderr || '').trim()}`);
+    }
+  }
+
+  // Recoverable path for CONFLICTING/BEHIND/DIRTY (or a matching merge
+  // failure): zero-token clean rebase first, else a capped resolver worker.
+  // Updates state (awaiting_review / fixing / blocked) and never throws past
+  // markBlocked. Always clears mergeAttempted on non-blocked outcomes so the
+  // merge is retried once the PR is ready again.
+  async function recoverUnmergeablePr(pr) {
+    const baseBranch = pr.base || (await getDefaultMainBranch(repoInfo.root));
+    const baseRef = `origin/${baseBranch}`;
+    let worktreePath;
+    try {
+      worktreePath = await ensurePrWorktree(pr);
+      await fetchOriginUnderLock();
+    } catch (err) {
+      await markBlocked(pr.id, err.message || String(err));
+      return;
+    }
+
+    let rebaseRes;
+    try {
+      rebaseRes = await execGit(['rebase', baseRef], worktreePath);
+    } catch (err) {
+      await markBlocked(pr.id, `git rebase ${baseRef} failed to run: ${err.message || err}`);
+      return;
+    }
+
+    if (rebaseRes.code === 0) {
+      const pushRes = await execGit(['push', '--force-with-lease', 'origin', pr.branch], worktreePath).catch(
+        (err) => ({ code: 1, stdout: '', stderr: String(err?.message || err) }),
+      );
+      if (pushRes.code !== 0) {
+        await markBlocked(pr.id, `git push --force-with-lease origin ${pr.branch} failed: ${(pushRes.stderr || '').trim()}`);
+        return;
+      }
+      let newHead = '';
+      try {
+        const headRes = await execGit(['rev-parse', 'HEAD'], worktreePath);
+        if (headRes.code === 0) {
+          newHead = (headRes.stdout || '').trim();
+        }
+      } catch {
+        newHead = '';
+      }
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!newHead) {
+        await markBlocked(pr.id, `Clean rebase onto ${baseRef} pushed but HEAD is unreadable`);
+        return;
+      }
+      if (newHead === st.headSha) {
+        await markBlocked(
+          pr.id,
+          `Auto-merge still failing after no-op rebase onto ${baseRef} (head still ${st.headSha?.slice(0, 7)}); manual intervention needed`,
+        );
+        return;
+      }
+      log('info', pr.id, `Clean rebase onto ${baseRef} pushed ${newHead.slice(0, 7)}; resuming review polling`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'awaiting_review';
+        p.headSha = newHead;
+        p.triggeredReviewSha = null;
+        p.mergeAttempted = false;
+        p.lastError = null;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+      });
+      return;
+    }
+
+    // Conflicts: abort immediately so the worktree is left clean.
+    await execGit(['rebase', '--abort'], worktreePath).catch(() => {});
+    const cur = stateStore.getSnapshot().prs[pr.id];
+    if (opts.maxRebaseRounds <= 0) {
+      await markBlocked(
+        pr.id,
+        `Rebase conflict on PR #${cur?.prNumber} onto ${baseRef} (automatic conflict resolution disabled: --max-rebase-rounds 0)`,
+      );
+      return;
+    }
+    if ((cur?.rebaseRounds || 0) >= opts.maxRebaseRounds) {
+      await markBlocked(pr.id, `Exhausted max rebase rounds (${opts.maxRebaseRounds}) on PR #${cur?.prNumber}`);
+      return;
+    }
+    if (activeWorkers.size >= opts.concurrency) {
+      log('info', pr.id, `Rebase conflict on PR #${cur?.prNumber}; at concurrency limit, will retry next cycle`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.mergeAttempted = false;
+        p.updatedAt = new Date().toISOString();
+      });
+      return;
+    }
+    const promise = runRebaseFixFlow(pr, baseBranch).finally(() => {
+      activeWorkers.delete(pr.id);
+    });
+    activeWorkers.set(pr.id, promise);
+    // Fire-and-forget (mirrors startFixFlow): the poll loop must keep polling
+    // other PRs instead of awaiting this resolver worker.
+  }
+
+  async function runRebaseFixFlow(pr, baseBranch) {
+    const snap = stateStore.getSnapshot();
+    const prState = snap.prs[pr.id];
+    const nextRound = (prState.rebaseRounds || 0) + 1;
+
+    const ownNotePath = path.join(notesDir, `${pr.id}.md`);
+    const logPath = path.join(logsDir, `${pr.id}.log`);
+    let worktreePath =
+      prState.worktreePath || path.join(opts.worktreeRoot, `${repoInfo.name}-${opts.slug}-${pr.id}`);
+
+    try {
+      if (!worktreePath || !fs.existsSync(worktreePath)) {
+        worktreePath = await ensurePrWorktree(pr);
+      }
+
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'fixing';
+        p.rebaseRounds = nextRound;
+        p.mergeAttempted = false;
+        p.updatedAt = new Date().toISOString();
+        p.lastError = null;
+      });
+
+      const prompt = buildRebasePrompt({
+        pr,
+        prNumber: prState.prNumber,
+        baseBranch,
+        ownNotePath,
+        round: nextRound,
+        maxRounds: opts.maxRebaseRounds,
+      });
+
+      log(
+        'info',
+        pr.id,
+        `Starting conflict-resolver worker (round ${nextRound}/${opts.maxRebaseRounds}) for PR #${prState.prNumber}`,
+      );
+      const res = await runWorker({
+        worktreePath,
+        logPath,
+        slug: opts.slug,
+        prId: pr.id,
+        model: pr.model || opts.model || '',
+        effort: pr.effort || opts.effort || '',
+        maxSteps: opts.maxSteps,
+        timeoutSec: opts.timeoutSec,
+        prompt,
+        modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
+        activeChildren,
+      });
+
+      if (shuttingDown) {
+        return;
+      }
+
+      if (res.timedOut) {
+        await markBlocked(pr.id, `Conflict-resolver worker round ${nextRound} timed out after ${opts.timeoutSec}s`);
+        return;
+      }
+      if (res.code !== 0) {
+        await markBlocked(
+          pr.id,
+          `Conflict-resolver worker round ${nextRound} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+        );
+        return;
+      }
+
+      if (await checkConflicts(worktreePath)) {
+        await markBlocked(pr.id, `Git conflict still present in worktree after rebase round ${nextRound}`);
+        return;
+      }
+
+      let newSha = '';
+      try {
+        const headRes = await execGit(['rev-parse', 'HEAD'], worktreePath);
+        if (headRes.code === 0) {
+          newSha = (headRes.stdout || '').trim();
+        }
+      } catch {
+        newSha = '';
+      }
+      if (!newSha || newSha === prState.headSha) {
+        await markBlocked(
+          pr.id,
+          `Conflict-resolver worker round ${nextRound} exited 0 without pushing a new commit (head still ${prState.headSha?.slice(0, 7)})`,
+        );
+        return;
+      }
+
+      log('info', pr.id, `Rebase round ${nextRound} pushed ${newSha.slice(0, 7)}; resuming review polling`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'awaiting_review';
+        p.headSha = newSha;
+        p.triggeredReviewSha = null;
+        p.mergeAttempted = false;
+        p.lastError = null;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+      });
+    } catch (err) {
+      if (!shuttingDown) {
+        await markBlocked(pr.id, err.message || String(err));
+      }
+    }
+  }
+
   async function pollMergedPrs() {
     const snap = stateStore.getSnapshot();
     const candidates = dag.filter((pr) => snap.prs[pr.id]?.status === 'ready_to_merge');
@@ -2591,9 +2902,19 @@ export async function runOrchestrator({
           });
           continue;
         }
-        // Opt-in auto-merge: merge exactly once per PR (mergeAttempted), so a
-        // failed merge marks the PR blocked instead of retrying every cycle.
+        // Opt-in auto-merge: recover from CONFLICTING/BEHIND/DIRTY before merging,
+        // and classify merge failures so only non-recoverable ones block immediately.
         if (opts.autoMerge === true && !st.mergeAttempted) {
+          const mergeability = await getPrMergeability(repoInfo.root, st.prNumber).catch(() => null);
+          if (classifyUnmergeable(mergeability)) {
+            log(
+              'info',
+              pr.id,
+              `PR #${st.prNumber} is ${mergeability.mergeable}/${mergeability.mergeStateStatus}; rebasing before merge`,
+            );
+            await recoverUnmergeablePr(pr);
+            continue;
+          }
           await stateStore.update((s) => {
             const p = s.prs[pr.id];
             p.mergeAttempted = true;
@@ -2604,7 +2925,12 @@ export async function runOrchestrator({
           try {
             await doMerge(repoInfo.root, st.prNumber, method);
           } catch (mergeErr) {
-            await markBlocked(pr.id, `Auto-merge failed for PR #${st.prNumber}: ${mergeErr.message || mergeErr}`);
+            if (isRecoverableMergeError(mergeErr)) {
+              log('info', pr.id, `Auto-merge hit a recoverable error; rebasing before retry`);
+              await recoverUnmergeablePr(pr);
+            } else {
+              await markBlocked(pr.id, `Auto-merge failed for PR #${st.prNumber}: ${mergeErr.message || mergeErr}`);
+            }
             continue;
           }
           const afterMergeState = await getPrMergeState(repoInfo.root, st.prNumber).catch(() => null);
