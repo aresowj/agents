@@ -370,6 +370,47 @@ describe('OPENCODE_CONFIG_CONTENT & CLI args generation', () => {
     assert.deepEqual(glmModel.body, { provider: { order: ['Z.AI'] } });
   });
 
+  it('omits agents.build.steps when maxSteps is 0 (default uncapped) to avoid the tool_choice none wrap-up bug', () => {
+    const uncapped = buildOpenCodeConfig({ maxSteps: 0 });
+    assert.equal('steps' in uncapped.agents.build, false);
+    assert.ok(
+      uncapped.agents.build.permissions.some((p) => p.action === 'question' && p.effect === 'deny'),
+      'agents.build.permissions question deny missing',
+    );
+
+    const defaulted = buildOpenCodeConfig({});
+    assert.equal('steps' in defaulted.agents.build, false);
+
+    const capped = buildOpenCodeConfig({ maxSteps: 150 });
+    assert.equal(capped.agents.build.steps, 150);
+  });
+
+  it('parses --max-steps 0/150, defaults to 0 uncapped, falls back --max-fix-steps, and rejects invalid values', () => {
+    const base = ['--slug', 's', '--plan', './plan.md', '--dag', './dag.json'];
+    const defaults = parseCliArgs(base);
+    assert.equal(defaults.maxSteps, 0);
+    assert.equal(defaults.maxFixSteps, 0);
+
+    const zero = parseCliArgs([...base, '--max-steps', '0']);
+    assert.equal(zero.maxSteps, 0);
+    assert.equal(zero.maxFixSteps, 0);
+    assert.equal('steps' in buildOpenCodeConfig({ maxSteps: zero.maxSteps }).agents.build, false);
+
+    const capped = parseCliArgs([...base, '--max-steps', '150']);
+    assert.equal(capped.maxSteps, 150);
+    assert.equal(capped.maxFixSteps, 150);
+    assert.equal(buildOpenCodeConfig({ maxSteps: capped.maxSteps }).agents.build.steps, 150);
+
+    const explicitFix = parseCliArgs([...base, '--max-steps', '150', '--max-fix-steps', '20']);
+    assert.equal(explicitFix.maxSteps, 150);
+    assert.equal(explicitFix.maxFixSteps, 20);
+
+    assert.throws(() => parseCliArgs([...base, '--max-steps=-1']), /Invalid --max-steps/i);
+    assert.throws(() => parseCliArgs([...base, '--max-steps', 'abc']), /Invalid --max-steps/i);
+    assert.throws(() => parseCliArgs([...base, '--max-fix-steps=-5']), /Invalid --max-fix-steps/i);
+    assert.throws(() => parseCliArgs([...base, '--max-fix-steps', '1.5']), /Invalid --max-fix-steps/i);
+  });
+
   it('builds opencode run args with and without effort and avoids duplicate #effort', () => {
     const withEffort = buildOpenCodeArgs({
       slug: 'my-plan',

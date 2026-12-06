@@ -29,8 +29,13 @@
  *   --concurrency <n>          Max concurrent PR workers (default: 2)
  *   --max-review-rounds <n>    Max REQUEST_CHANGES fix rounds per PR (default: 3)
  *   --poll-interval-sec <n>    GitHub review poll interval in seconds (default: 60)
- *   --max-steps <n>            OpenCode agents.build.steps cap (default: 40)
- *   --timeout-sec <n>          Per-worker child-process timeout in seconds (default: 1800)
+ *   --max-steps <n>            OpenCode agents.build.steps cap (default: 0 = uncapped;
+ *                              omit steps so OpenCode v2 never triggers its forced
+ *                              `tool_choice: "none"` wrap-up bug on `auto`-only providers)
+ *   --max-fix-steps <n>        Fix-worker steps cap (default: 0 = uncapped, falls back
+ *                              to --max-steps when unset)
+ *   --timeout-sec <n>          Per-worker child-process timeout in seconds (default: 1800;
+ *                              the runaway-loop safety cap when steps are uncapped)
  *   --model <provider/model>   Default model when a DAG entry omits `model`
  *   --effort <level>           Default reasoning effort when a DAG entry omits `effort`
  *   --workflow <file|none>     Review workflow filename (default: on-demand-pr-review.yml;
@@ -68,7 +73,8 @@ const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_MAX_REVIEW_ROUNDS = 3;
 const DEFAULT_POLL_INTERVAL_SEC = 60;
-const DEFAULT_MAX_STEPS = 40;
+const DEFAULT_MAX_STEPS = 0;
+const DEFAULT_MAX_FIX_STEPS = 0;
 const DEFAULT_TIMEOUT_SEC = 1800;
 const DEFAULT_WORKFLOW = 'on-demand-pr-review.yml';
 const DEFAULT_DEBOUNCE_GRACE_MS = 20_000;
@@ -126,6 +132,17 @@ function parsePositiveInt(value, flagName) {
   return n;
 }
 
+function parseNonNegativeInt(value, flagName) {
+  if (!/^\d+$/.test(String(value))) {
+    throw new Error(`Invalid ${flagName}: expected a non-negative integer, got "${value}"`);
+  }
+  const n = Number.parseInt(String(value), 10);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`Invalid ${flagName}: must be >= 0, got "${value}"`);
+  }
+  return n;
+}
+
 export function printUsage(stream = process.stdout) {
   stream.write(
     [
@@ -145,7 +162,8 @@ export function printUsage(stream = process.stdout) {
       `  --concurrency <n>          Max parallel PRs (default: ${DEFAULT_CONCURRENCY})`,
       `  --max-review-rounds <n>    Max review-fix rounds per PR (default: ${DEFAULT_MAX_REVIEW_ROUNDS})`,
       `  --poll-interval-sec <n>    GitHub review poll interval in seconds (default: ${DEFAULT_POLL_INTERVAL_SEC})`,
-      `  --max-steps <n>            OpenCode agents.build.steps cap (default: ${DEFAULT_MAX_STEPS})`,
+      `  --max-steps <n>            OpenCode agents.build.steps cap (default: ${DEFAULT_MAX_STEPS} = uncapped; --timeout-sec is the safety cap)`,
+      `  --max-fix-steps <n>        Fix-worker steps cap (default: ${DEFAULT_MAX_FIX_STEPS} = uncapped, falls back to --max-steps when unset)`,
       `  --timeout-sec <n>          Per-worker timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC})`,
       '  --repo <path>              Target git repository (default: current directory)',
       '  --model <provider/model>   Default model when DAG node omits model',
@@ -172,6 +190,7 @@ export function parseCliArgs(argv) {
       'max-review-rounds': { type: 'string', default: String(DEFAULT_MAX_REVIEW_ROUNDS) },
       'poll-interval-sec': { type: 'string', default: String(DEFAULT_POLL_INTERVAL_SEC) },
       'max-steps': { type: 'string', default: String(DEFAULT_MAX_STEPS) },
+      'max-fix-steps': { type: 'string' },
       'timeout-sec': { type: 'string', default: String(DEFAULT_TIMEOUT_SEC) },
       model: { type: 'string' },
       effort: { type: 'string' },
@@ -189,6 +208,12 @@ export function parseCliArgs(argv) {
     throw new Error(`Unexpected positional arguments: ${positionals.join(', ')}`);
   }
 
+  const maxSteps = parseNonNegativeInt(values['max-steps'], '--max-steps');
+  const maxFixSteps =
+    values['max-fix-steps'] === undefined
+      ? maxSteps
+      : parseNonNegativeInt(values['max-fix-steps'], '--max-fix-steps');
+
   const opts = {
     help: values.help,
     slug: values.slug || '',
@@ -198,7 +223,8 @@ export function parseCliArgs(argv) {
     concurrency: parsePositiveInt(values.concurrency, '--concurrency'),
     maxReviewRounds: parsePositiveInt(values['max-review-rounds'], '--max-review-rounds'),
     pollIntervalSec: parsePositiveInt(values['poll-interval-sec'], '--poll-interval-sec'),
-    maxSteps: parsePositiveInt(values['max-steps'], '--max-steps'),
+    maxSteps,
+    maxFixSteps,
     timeoutSec: parsePositiveInt(values['timeout-sec'], '--timeout-sec'),
     model: values.model || '',
     effort: values.effort || '',
@@ -838,6 +864,14 @@ function setProviderModelOptions(config, providerId, modelId, optionsObj) {
 }
 
 export function buildOpenCodeConfig({ maxSteps = DEFAULT_MAX_STEPS, model = '', modelOptionsEnv = '' } = {}) {
+  const buildAgent = {
+    permissions: [{ action: 'question', resource: '*', effect: 'deny' }],
+  };
+  // Omit `steps` entirely when uncapped (0) so OpenCode v2 never triggers its
+  // forced `tool_choice: "none"` wrap-up summary turn on `auto`-only providers.
+  if (Number(maxSteps) > 0) {
+    buildAgent.steps = Number(maxSteps);
+  }
   const config = {
     websearch: {
       provider: 'exa',
@@ -859,10 +893,7 @@ export function buildOpenCodeConfig({ maxSteps = DEFAULT_MAX_STEPS, model = '', 
       { action: 'read', resource: '**/*.env.example', effect: 'allow' },
     ],
     agents: {
-      build: {
-        steps: maxSteps,
-        permissions: [{ action: 'question', resource: '*', effect: 'deny' }],
-      },
+      build: buildAgent,
     },
   };
 
@@ -1635,12 +1666,13 @@ export function formatStatusTable(state) {
 }
 
 function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }) {
+  const maxFixSteps = opts.maxFixSteps ?? opts.maxSteps;
   const lines = [
     `=== DRY RUN: ${opts.slug} ===`,
     `Repo:          ${repoInfo.root} (${repoInfo.name})`,
     `State dir:     ${stateDir}`,
     `Worktree root: ${opts.worktreeRoot}`,
-    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} timeoutSec=${opts.timeoutSec}`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} timeoutSec=${opts.timeoutSec} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
     '',
     'Execution Waves:',
   ];
@@ -1962,7 +1994,7 @@ export async function runOrchestrator({
         prId: pr.id,
         model: pr.model || opts.model || '',
         effort: pr.effort || opts.effort || '',
-        maxSteps: opts.maxSteps,
+        maxSteps: opts.maxFixSteps ?? opts.maxSteps,
         timeoutSec: opts.timeoutSec,
         prompt,
         modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
