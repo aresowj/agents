@@ -87,10 +87,11 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { parseArgs as nodeParseArgs, promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const SCRIPT_FILE = fileURLToPath(import.meta.url);
 
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DEFAULT_CONCURRENCY = 2;
@@ -169,6 +170,32 @@ function parseNonNegativeInt(value, flagName) {
     throw new Error(`Invalid ${flagName}: must be >= 0, got "${value}"`);
   }
   return n;
+}
+
+export async function readExitFile(exitFile) {
+  if (!exitFile) {
+    return null;
+  }
+  try {
+    const raw = await fsp.readFile(exitFile, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !('code' in parsed)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeExitResult(exit) {
+  const e = exit && typeof exit === 'object' ? exit : {};
+  return {
+    code: typeof e.code === 'number' ? e.code : 1,
+    signal: e.signal || null,
+    timedOut: !!e.timedOut,
+    error: e.error ?? null,
+  };
 }
 
 export function printUsage(stream = process.stdout) {
@@ -825,6 +852,11 @@ export function createInitialPrState(pr) {
     worktreePath: null,
     reviewRounds: 0,
     rebaseRounds: 0,
+    workerPid: null,
+    workerKind: null,
+    workerExitFile: null,
+    workerStartedAt: null,
+    workerBaseSha: null,
     triggeredReviewSha: null,
     lastError: null,
     startedAt: null,
@@ -866,6 +898,21 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     }
     if (typeof existing.rebaseRounds !== 'number') {
       existing.rebaseRounds = 0;
+    }
+    for (const k of ['workerPid', 'workerKind', 'workerExitFile', 'workerStartedAt', 'workerBaseSha']) {
+      if (existing[k] === undefined) {
+        existing[k] = null;
+      }
+    }
+    if (
+      (existing.workerPid != null || existing.workerExitFile != null) &&
+      (existing.status === 'implementing' || existing.status === 'fixing')
+    ) {
+      // In-flight worker from before a restart: keep the active state so the
+      // orchestrator can adopt a live worker or finalize a finished one.
+      existing.lastError = 'Resumed with in-flight worker; adopting or finalizing on startup';
+      existing.updatedAt = now;
+      continue;
     }
 
     // Backwards-compatible resume: map legacy state names to the new lifecycle.
@@ -1580,80 +1627,102 @@ async function runOpenCodeWorker({
   logPath,
   slug,
   prId,
-  model,
-  effort,
+  model = '',
+  effort = '',
   maxSteps,
   timeoutSec,
   prompt,
   modelOptionsEnv,
   activeChildren,
+  runsDir,
+  onLaunched,
+  signal,
 }) {
   await fsp.mkdir(path.dirname(logPath), { recursive: true });
   const config = buildOpenCodeConfig({ maxSteps, model, modelOptionsEnv });
   const args = buildOpenCodeArgs({ slug, prId, model, effort, prompt });
+  const opencodeBin = process.env.OPENCODE_BIN || 'opencode';
+
+  const runs = runsDir || path.join(path.dirname(path.dirname(logPath)), 'runs');
+  const specPath = path.join(runs, `${prId}.spec.json`);
+  const exitFile = path.join(runs, `${prId}.exit.json`);
 
   const logHandle = await fsp.open(logPath, 'a');
   const header = `\n===== [${formatTimestamp()}] opencode run (${slug} ${prId}) model=${model || 'default'}${effort ? `#${effort}` : ''} =====\n`;
   await logHandle.write(header);
+  await logHandle.close().catch(() => {});
 
-  const opencodeBin = process.env.OPENCODE_BIN || 'opencode';
+  const spec = {
+    command: opencodeBin,
+    args,
+    cwd: worktreePath,
+    logPath,
+    timeoutSec,
+    configContent: JSON.stringify(config),
+    exitFile,
+  };
+  await fsp.mkdir(runs, { recursive: true });
+  await fsp.unlink(exitFile).catch(() => {});
+  await fsp.writeFile(specPath, JSON.stringify(spec, null, 2), 'utf8');
 
-  return new Promise((resolve) => {
-    const child = spawn(opencodeBin, args, {
-      cwd: worktreePath,
-      stdio: ['ignore', logHandle.fd, logHandle.fd],
-      env: {
-        ...process.env,
-        OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
-      },
-    });
-
-    activeChildren.add(child);
-    let timedOut = false;
-    let killTimer = null;
-
-    const timeoutTimer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // already exited
-        }
-      }, 5000);
-      killTimer.unref();
-    }, timeoutSec * 1000);
-    timeoutTimer.unref();
-
-    const finish = async (code, signal, error) => {
-      clearTimeout(timeoutTimer);
-      if (killTimer) {
-        clearTimeout(killTimer);
-      }
-      activeChildren.delete(child);
-      await logHandle.close().catch(() => {});
-      resolve({
-        code: typeof code === 'number' ? code : 1,
-        signal: signal || null,
-        timedOut,
-        error: error ? error.message : null,
-      });
-    };
-
-    child.on('error', (err) => {
-      // Spawn failure (missing binary or cwd): record exactly what failed in
-      // the PR log so lastError is never a bare `code -2`.
-      const detail = `opencode spawn failed: ${err.message} (code=${err.code} bin=${opencodeBin} cwd=${worktreePath})`;
-      logHandle
-        .write(`\n!!!!! [${formatTimestamp()}] ${detail}\n`)
-        .catch(() => {})
-        .then(() => finish(1, null, err));
-    });
-    child.on('close', (code, signal) => {
-      finish(code, signal, null);
-    });
+  const startTime = Date.now();
+  const child = spawn(process.execPath, [SCRIPT_FILE, '--internal-worker-wrapper', specPath], {
+    cwd: worktreePath,
+    detached: true,
+    stdio: 'ignore',
   });
+  child.unref();
+
+  if (onLaunched) {
+    try {
+      await onLaunched({ pid: child.pid ?? null, exitFile });
+    } catch {}
+  }
+
+  const stale = async () => {
+    await fsp.unlink(exitFile).catch(() => {});
+  };
+  for (;;) {
+    const exit = await readExitFile(exitFile);
+    if (exit) {
+      const ts = Date.parse(exit.finishedAt || '');
+      if (!Number.isNaN(ts) && ts < startTime - 1000) {
+        await stale();
+      } else {
+        return { ...normalizeExitResult(exit), workerPid: child.pid ?? null, workerExitFile: exitFile };
+      }
+    }
+    if (signal?.aborted) {
+      return {
+        code: 1,
+        signal: null,
+        timedOut: false,
+        error: 'orchestrator shutting down',
+        workerPid: child.pid ?? null,
+        workerExitFile: exitFile,
+      };
+    }
+    if (child.pid && !isProcessAlive(child.pid)) {
+      await sleepAbortable(5000, signal);
+      const late = await readExitFile(exitFile);
+      if (late) {
+        const ts = Date.parse(late.finishedAt || '');
+        if (Number.isNaN(ts) || ts >= startTime - 1000) {
+          return { ...normalizeExitResult(late), workerPid: child.pid ?? null, workerExitFile: exitFile };
+        }
+        await stale();
+      }
+      return {
+        code: 1,
+        signal: null,
+        timedOut: false,
+        error: `worker wrapper (pid ${child.pid}) died without writing ${exitFile}`,
+        workerPid: child.pid ?? null,
+        workerExitFile: exitFile,
+      };
+    }
+    await sleepAbortable(1000, signal);
+  }
 }
 
 async function fetchPrInfo(repoRoot, branch) {
@@ -1975,12 +2044,119 @@ async function fetchPrDiff(repoRoot, prNumber) {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Detached Worker Wrapper (`--internal-worker-wrapper <specPath>`)
+// ---------------------------------------------------------------------------
+
+async function runInternalWorkerWrapper(specPath) {
+  const spec = JSON.parse(await fsp.readFile(specPath, 'utf8'));
+  const { command, args, cwd, logPath, timeoutSec, configContent, exitFile } = spec;
+  await fsp.mkdir(path.dirname(logPath), { recursive: true });
+  const logHandle = await fsp.open(logPath, 'a');
+
+  let child = null;
+  let timedOut = false;
+  let finished = false;
+  let killTimer = null;
+  let safetyTimer = null;
+
+  const writeExitFile = async (result) => {
+    const payload =
+      `${JSON.stringify({ pid: child?.pid ?? null, ...result, finishedAt: new Date().toISOString() })}\n`;
+    await fsp.mkdir(path.dirname(exitFile), { recursive: true });
+    const tmpPath = `${exitFile}.${process.pid}.tmp`;
+    await fsp.writeFile(tmpPath, payload, 'utf8');
+    await fsp.rename(tmpPath, exitFile);
+  };
+
+  const finish = async (result) => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    if (timeoutTimer) {
+      clearTimeout(timeoutTimer);
+    }
+    if (killTimer) {
+      clearTimeout(killTimer);
+    }
+    if (safetyTimer) {
+      clearTimeout(safetyTimer);
+    }
+    try {
+      await writeExitFile(result);
+    } catch {}
+    try {
+      await logHandle.close();
+    } catch {}
+    process.exit(0);
+  };
+
+  const timeoutTimer = setTimeout(
+    () => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, 5000);
+    },
+    Math.max(1, Number(timeoutSec) || 0) * 1000,
+  );
+
+  child = spawn(command, args || [], {
+    cwd,
+    stdio: ['ignore', logHandle.fd, logHandle.fd],
+    env: { ...process.env, OPENCODE_CONFIG_CONTENT: String(configContent || '{}') },
+  });
+
+  child.on('error', async (err) => {
+    try {
+      await logHandle.write(
+        `\n!!!!! [${formatTimestamp()}] opencode spawn failed: ${err.message} (code=${err.code} bin=${command} cwd=${cwd})\n`,
+      );
+    } catch {}
+    await finish({ code: 1, signal: null, timedOut: false, error: err.message });
+  });
+
+  child.on('close', async (code, signal) => {
+    await finish({
+      code: typeof code === 'number' ? code : 1,
+      signal: signal || null,
+      timedOut,
+      error: timedOut ? `opencode run timed out after ${timeoutSec}s` : null,
+    });
+  });
+
+  const terminateChild = () => {
+    try {
+      child.kill('SIGTERM');
+    } catch {}
+    killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+    }, 5000);
+    safetyTimer = setTimeout(
+      () => {
+        finish({ code: null, signal: 'SIGTERM', timedOut: false, error: 'wrapper terminated before child exited' });
+      },
+      15000,
+    );
+  };
+  process.on('SIGTERM', terminateChild);
+  process.on('SIGINT', terminateChild);
+}
+
 // Status & Dry-Run Formatting
 // ---------------------------------------------------------------------------
 
 export function formatStatusTable(state) {
   const prs = Object.values(state.prs || {});
-  const headers = ['ID', 'STATUS', 'PR', 'ROUNDS', 'BRANCH', 'HEAD', 'LAST ERROR'];
+  const headers = ['ID', 'STATUS', 'PR', 'ROUNDS', 'BRANCH', 'HEAD', 'WORKER', 'LAST ERROR'];
   const rows = prs.map((p) => [
     p.id,
     p.status,
@@ -1988,6 +2164,7 @@ export function formatStatusTable(state) {
     String(p.reviewRounds ?? 0),
     p.branch,
     p.headSha ? p.headSha.slice(0, 7) : '-',
+    p.workerPid ? `${p.workerKind || '?'}:${p.workerPid}` : '-',
     p.lastError ? p.lastError.replace(/\s+/g, ' ').slice(0, 60) : '-',
   ]);
 
@@ -2151,6 +2328,14 @@ export async function runOrchestrator({
       return res.stdout.trim();
     });
 
+  function clearWorkerState(p) {
+    p.workerPid = null;
+    p.workerKind = null;
+    p.workerExitFile = null;
+    p.workerStartedAt = null;
+    p.workerBaseSha = null;
+  }
+
   async function markBlocked(prId, reason) {
     log('error', prId, `BLOCKED: ${reason}`);
     await stateStore.update((s) => {
@@ -2159,6 +2344,7 @@ export async function runOrchestrator({
       p.lastError = reason;
       p.updatedAt = new Date().toISOString();
       p.finishedAt = p.updatedAt;
+      clearWorkerState(p);
     });
   }
 
@@ -2203,10 +2389,334 @@ export async function runOrchestrator({
     return headSha;
   }
 
+  // Shared post-worker finalizers. Each reads fresh state (adoption may
+  // finalize long after launch), clears worker tracking on completion, and
+  // treats a Unix signal (no exit code) as an interruption: reset to the
+  // pre-worker state instead of blocking.
+  async function finalizeImplementFlow(pr, res, worktreePath) {
+    if (res.timedOut) {
+      await markBlocked(pr.id, `Implementation worker timed out after ${opts.timeoutSec}s`);
+      return;
+    }
+    if (res.code !== 0 && !res.signal) {
+      await markBlocked(
+        pr.id,
+        `Implementation worker exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+      );
+      return;
+    }
+    if (res.signal) {
+      log('warn', pr.id, `Implementation worker interrupted (${res.signal}); resetting to pending`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'pending';
+        clearWorkerState(p);
+        p.lastError = `Implementation worker interrupted (${res.signal}); will re-run`;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+      });
+      return;
+    }
+
+    if (await checkConflicts(worktreePath)) {
+      await markBlocked(pr.id, 'Git merge/rebase conflict detected in worktree after implementation');
+      return;
+    }
+
+    const prInfo = await getPrInfo(repoInfo.root, pr.branch);
+    if (!prInfo || !prInfo.number) {
+      await markBlocked(
+        pr.id,
+        `Worker exited 0 but no open PR found on GitHub for branch "${pr.branch}"`,
+      );
+      return;
+    }
+
+    // implementing -> pr_opened: worker exited 0 and the PR exists.
+    await stateStore.update((s) => {
+      const p = s.prs[pr.id];
+      p.status = 'pr_opened';
+      p.prNumber = prInfo.number;
+      p.headSha = prInfo.headRefOid || p.headSha || null;
+      p.triggeredReviewSha = null;
+      p.lastError = null;
+      p.updatedAt = new Date().toISOString();
+      clearWorkerState(p);
+    });
+    const headSha = await promotePrOpenedToAwaitingReview(pr, worktreePath);
+    if (!headSha) {
+      return;
+    }
+    log('info', pr.id, `PR #${prInfo.number} awaiting review at ${headSha.slice(0, 7)}`);
+  }
+
+  async function finalizeFixFlow(pr, res, worktreePath) {
+    const cur = stateStore.getSnapshot().prs[pr.id];
+    if (res.timedOut) {
+      await markBlocked(pr.id, `Fix worker round ${cur?.reviewRounds || 0} timed out after ${opts.timeoutSec}s`);
+      return;
+    }
+    if (res.code !== 0 && !res.signal) {
+      await markBlocked(
+        pr.id,
+        `Fix worker round ${cur?.reviewRounds || 0} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+      );
+      return;
+    }
+    if (res.signal) {
+      log('warn', pr.id, `Fix worker interrupted (${res.signal}); resuming review polling`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'awaiting_review';
+        clearWorkerState(p);
+        p.lastError = `Fix worker interrupted (${res.signal}); re-polling review state`;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+      });
+      return;
+    }
+
+    if (await checkConflicts(worktreePath)) {
+      await markBlocked(pr.id, `Git conflict detected in worktree after fix round ${cur?.reviewRounds || 0}`);
+      return;
+    }
+
+    const fresh = stateStore.getSnapshot().prs[pr.id];
+    const prInfo = await getPrInfo(repoInfo.root, pr.branch);
+    const newSha = prInfo?.headRefOid || (await getWorktreeHead(worktreePath));
+    if (!newSha || newSha === fresh.headSha) {
+      await markBlocked(
+        pr.id,
+        `Fix worker round ${fresh.reviewRounds || 0} exited 0 without pushing a new commit (head still ${fresh.headSha?.slice(0, 7)})`,
+      );
+      return;
+    }
+
+    log('info', pr.id, `Fix round ${fresh.reviewRounds || 0} pushed ${newSha.slice(0, 7)}; resuming review polling`);
+    await stateStore.update((s) => {
+      const p = s.prs[pr.id];
+      p.status = 'awaiting_review';
+      p.headSha = newSha;
+      p.triggeredReviewSha = null;
+      p.lastError = null;
+      p.finishedAt = null;
+      p.updatedAt = new Date().toISOString();
+      clearWorkerState(p);
+    });
+  }
+
+  async function finalizeRebaseFlow(pr, res, worktreePath) {
+    const cur = stateStore.getSnapshot().prs[pr.id];
+    if (res.timedOut) {
+      await markBlocked(pr.id, `Conflict-resolver worker round ${cur?.rebaseRounds || 0} timed out after ${opts.timeoutSec}s`);
+      return;
+    }
+    if (res.code !== 0 && !res.signal) {
+      await markBlocked(
+        pr.id,
+        `Conflict-resolver worker round ${cur?.rebaseRounds || 0} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+      );
+      return;
+    }
+    if (res.signal) {
+      log('warn', pr.id, `Conflict-resolver worker interrupted (${res.signal}); will retry merge recovery`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'ready_to_merge';
+        p.mergeAttempted = false;
+        clearWorkerState(p);
+        p.lastError = `Conflict-resolver worker interrupted (${res.signal}); will retry merge recovery`;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+      });
+      return;
+    }
+
+    if (await checkConflicts(worktreePath)) {
+      await markBlocked(pr.id, `Git conflict still present in worktree after rebase round ${cur?.rebaseRounds || 0}`);
+      return;
+    }
+
+    const fresh = stateStore.getSnapshot().prs[pr.id];
+    let newSha = '';
+    try {
+      const headRes = await execGit(['rev-parse', 'HEAD'], worktreePath);
+      if (headRes.code === 0) {
+        newSha = (headRes.stdout || '').trim();
+      }
+    } catch {
+      newSha = '';
+    }
+    if (!newSha || newSha === fresh.headSha) {
+      await markBlocked(
+        pr.id,
+        `Conflict-resolver worker round ${fresh.rebaseRounds || 0} exited 0 without pushing a new commit (head still ${fresh.headSha?.slice(0, 7)})`,
+      );
+      return;
+    }
+
+    log('info', pr.id, `Rebase round ${fresh.rebaseRounds || 0} pushed ${newSha.slice(0, 7)}; resuming review polling`);
+    await stateStore.update((s) => {
+      const p = s.prs[pr.id];
+      p.status = 'awaiting_review';
+      p.headSha = newSha;
+      p.triggeredReviewSha = null;
+      p.mergeAttempted = false;
+      p.lastError = null;
+      p.finishedAt = null;
+      p.updatedAt = new Date().toISOString();
+      clearWorkerState(p);
+    });
+  }
+
+  // Dispatch an exit-file result to the finalizer matching the recorded kind.
+  async function finalizeWorkerResult(pr, rawExit) {
+    const res = normalizeExitResult(rawExit);
+    try {
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!st) {
+        return;
+      }
+      const kind = st.workerKind || (st.status === 'implementing' ? 'implement' : 'fix');
+      const worktreePath = st.worktreePath || path.join(opts.worktreeRoot, `${repoInfo.name}-${opts.slug}-${pr.id}`);
+      if (kind === 'implement') {
+        await finalizeImplementFlow(pr, res, worktreePath);
+      } else if (kind === 'rebase') {
+        await finalizeRebaseFlow(pr, res, worktreePath);
+      } else {
+        await finalizeFixFlow(pr, res, worktreePath);
+      }
+    } catch (err) {
+      if (!shuttingDown) {
+        await markBlocked(pr.id, err.message || String(err));
+      }
+    }
+  }
+
+  // Fallback when a tracked worker is gone with no exit file: re-check GitHub
+  // for a landed PR, else reset to the pre-worker state so work resumes.
+  async function resetInterruptedWorker(pr, reason) {
+    const st = stateStore.getSnapshot().prs[pr.id];
+    if (!st) {
+      return;
+    }
+    const kind = st.workerKind || (st.status === 'implementing' ? 'implement' : 'fix');
+    if (kind === 'implement') {
+      let promoted = false;
+      try {
+        const info = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
+        if (info && info.number) {
+          const wt = st.worktreePath && fs.existsSync(st.worktreePath) ? st.worktreePath : null;
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.status = 'pr_opened';
+            p.prNumber = info.number;
+            p.headSha = info.headRefOid || p.headSha || null;
+            p.triggeredReviewSha = null;
+            p.lastError = null;
+            p.updatedAt = new Date().toISOString();
+          });
+          if (wt) {
+            const sha = await promotePrOpenedToAwaitingReview(pr, wt).catch(() => null);
+            promoted = !!sha;
+          }
+        }
+      } catch {
+        promoted = false;
+      }
+      if (!promoted) {
+        log('warn', pr.id, `Resetting interrupted implement worker: ${reason}`);
+        await stateStore.update((s) => {
+          const p = s.prs[pr.id];
+          p.status = 'pending';
+          clearWorkerState(p);
+          p.lastError = reason;
+          p.finishedAt = null;
+          p.updatedAt = new Date().toISOString();
+        });
+      }
+      return;
+    }
+    log('warn', pr.id, `Resetting interrupted ${kind} worker: ${reason}`);
+    await stateStore.update((s) => {
+      const p = s.prs[pr.id];
+      p.status = kind === 'rebase' ? 'ready_to_merge' : 'awaiting_review';
+      if (kind === 'rebase') {
+        p.mergeAttempted = false;
+      }
+      clearWorkerState(p);
+      p.lastError = reason;
+      p.finishedAt = null;
+      p.updatedAt = new Date().toISOString();
+    });
+  }
+
+  // Adopt in-flight workers from a previous run: live ones join activeWorkers
+  // (holding a concurrency slot) and finalize when their exit file lands;
+  // finished ones finalize immediately; gone ones without an exit file reset.
+  async function adoptInFlightWorkers() {
+    const snap = stateStore.getSnapshot();
+    const candidates = dag.filter((pr) => {
+      const st = snap.prs[pr.id];
+      if (!st) {
+        return false;
+      }
+      if (st.status === 'implementing' || st.status === 'fixing') {
+        return true;
+      }
+      return st.workerPid != null;
+    });
+    for (const pr of candidates) {
+      if (shuttingDown) {
+        return;
+      }
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!st || (st.status !== 'implementing' && st.status !== 'fixing' && st.workerPid == null)) {
+        continue;
+      }
+      const exitFile = st.workerExitFile || path.join(stateDir, 'runs', `${pr.id}.exit.json`);
+      if (st.workerPid != null && isProcessAlive(st.workerPid)) {
+        log('info', pr.id, `Adopting live ${st.workerKind || 'unknown'} worker (pid ${st.workerPid})`);
+        const promise = watchWorkerExit(pr, exitFile, st.workerPid).finally(() => {
+          activeWorkers.delete(pr.id);
+        });
+        activeWorkers.set(pr.id, promise);
+        continue;
+      }
+      const exit = await readExitFile(exitFile);
+      if (exit) {
+        log('info', pr.id, `Finalizing finished worker from ${exitFile}`);
+        await finalizeWorkerResult(pr, exit);
+        continue;
+      }
+      await resetInterruptedWorker(pr, `tracked worker (pid ${st.workerPid ?? 'unknown'}) is gone with no exit file`);
+    }
+  }
+
+  async function watchWorkerExit(pr, exitFile, pid) {
+    for (;;) {
+      if (shuttingDown) {
+        return;
+      }
+      const exit = await readExitFile(exitFile);
+      if (exit) {
+        await finalizeWorkerResult(pr, exit);
+        return;
+      }
+      if (!isProcessAlive(pid)) {
+        await resetInterruptedWorker(pr, `adopted worker (pid ${pid}) exited without an exit file`);
+        return;
+      }
+      await sleepAbortable(5000, abortController.signal);
+    }
+  }
+
   async function runImplementFlow(pr) {
+
     const ownNotePath = path.join(notesDir, `${pr.id}.md`);
     const logPath = path.join(logsDir, `${pr.id}.log`);
     const depNotePaths = pr.dependsOn.map((depId) => path.join(notesDir, `${depId}.md`));
+    const workerKind = 'implement';
     const priorWorktreePath = stateStore.getSnapshot().prs[pr.id]?.worktreePath;
 
     try {
@@ -2280,53 +2790,27 @@ export async function runOrchestrator({
         prompt,
         modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
         activeChildren,
+        runsDir: path.join(stateDir, 'runs'),
+        signal: abortController.signal,
+        onLaunched: async ({ pid, exitFile }) => {
+          const fresh = stateStore.getSnapshot().prs[pr.id];
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.workerPid = pid;
+            p.workerKind = workerKind;
+            p.workerExitFile = exitFile;
+            p.workerStartedAt = new Date().toISOString();
+            p.workerBaseSha = fresh?.headSha ?? null;
+            p.updatedAt = new Date().toISOString();
+          });
+        },
       });
 
       if (shuttingDown) {
         return;
       }
 
-      if (res.timedOut) {
-        await markBlocked(pr.id, `Implementation worker timed out after ${opts.timeoutSec}s`);
-        return;
-      }
-      if (res.code !== 0) {
-        await markBlocked(
-          pr.id,
-          `Implementation worker exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
-        );
-        return;
-      }
-
-      if (await checkConflicts(worktreePath)) {
-        await markBlocked(pr.id, 'Git merge/rebase conflict detected in worktree after implementation');
-        return;
-      }
-
-      const prInfo = await getPrInfo(repoInfo.root, pr.branch);
-      if (!prInfo || !prInfo.number) {
-        await markBlocked(
-          pr.id,
-          `Worker exited 0 but no open PR found on GitHub for branch "${pr.branch}"`,
-        );
-        return;
-      }
-
-      // implementing -> pr_opened: worker exited 0 and the PR exists.
-      await stateStore.update((s) => {
-        const p = s.prs[pr.id];
-        p.status = 'pr_opened';
-        p.prNumber = prInfo.number;
-        p.headSha = prInfo.headRefOid || p.headSha || null;
-        p.triggeredReviewSha = null;
-        p.lastError = null;
-        p.updatedAt = new Date().toISOString();
-      });
-      const headSha = await promotePrOpenedToAwaitingReview(pr, worktreePath);
-      if (!headSha) {
-        return;
-      }
-      log('info', pr.id, `PR #${prInfo.number} awaiting review at ${headSha.slice(0, 7)}`);
+      await finalizeImplementFlow(pr, res, worktreePath);
     } catch (err) {
       if (!shuttingDown) {
         await markBlocked(pr.id, err.message || String(err));
@@ -2338,6 +2822,7 @@ export async function runOrchestrator({
     const snap = stateStore.getSnapshot();
     const prState = snap.prs[pr.id];
     const nextRound = (prState.reviewRounds || 0) + 1;
+    const workerKind = 'fix';
 
     if (nextRound > opts.maxReviewRounds) {
       await markBlocked(
@@ -2427,47 +2912,27 @@ export async function runOrchestrator({
         prompt,
         modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
         activeChildren,
+        runsDir: path.join(stateDir, 'runs'),
+        signal: abortController.signal,
+        onLaunched: async ({ pid, exitFile }) => {
+          const fresh = stateStore.getSnapshot().prs[pr.id];
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.workerPid = pid;
+            p.workerKind = workerKind;
+            p.workerExitFile = exitFile;
+            p.workerStartedAt = new Date().toISOString();
+            p.workerBaseSha = fresh?.headSha ?? null;
+            p.updatedAt = new Date().toISOString();
+          });
+        },
       });
 
       if (shuttingDown) {
         return;
       }
 
-      if (res.timedOut) {
-        await markBlocked(pr.id, `Fix worker round ${nextRound} timed out after ${opts.timeoutSec}s`);
-        return;
-      }
-      if (res.code !== 0) {
-        await markBlocked(
-          pr.id,
-          `Fix worker round ${nextRound} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
-        );
-        return;
-      }
-
-      if (await checkConflicts(worktreePath)) {
-        await markBlocked(pr.id, `Git conflict detected in worktree after fix round ${nextRound}`);
-        return;
-      }
-
-      const prInfo = await getPrInfo(repoInfo.root, pr.branch);
-      const newSha = prInfo?.headRefOid || (await getWorktreeHead(worktreePath));
-      if (!newSha || newSha === prState.headSha) {
-        await markBlocked(
-          pr.id,
-          `Fix worker round ${nextRound} exited 0 without pushing a new commit (head still ${prState.headSha?.slice(0, 7)})`,
-        );
-        return;
-      }
-
-      log('info', pr.id, `Fix round ${nextRound} pushed ${newSha.slice(0, 7)}; resuming review polling`);
-      await stateStore.update((s) => {
-        const p = s.prs[pr.id];
-        p.status = 'awaiting_review';
-        p.headSha = newSha;
-        p.triggeredReviewSha = null;
-        p.updatedAt = new Date().toISOString();
-      });
+      await finalizeFixFlow(pr, res, worktreePath);
     } catch (err) {
       if (!shuttingDown) {
         await markBlocked(pr.id, err.message || String(err));
@@ -2774,6 +3239,7 @@ export async function runOrchestrator({
     const snap = stateStore.getSnapshot();
     const prState = snap.prs[pr.id];
     const nextRound = (prState.rebaseRounds || 0) + 1;
+    const workerKind = 'rebase';
 
     const ownNotePath = path.join(notesDir, `${pr.id}.md`);
     const logPath = path.join(logsDir, `${pr.id}.log`);
@@ -2820,57 +3286,27 @@ export async function runOrchestrator({
         prompt,
         modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
         activeChildren,
+        runsDir: path.join(stateDir, 'runs'),
+        signal: abortController.signal,
+        onLaunched: async ({ pid, exitFile }) => {
+          const fresh = stateStore.getSnapshot().prs[pr.id];
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.workerPid = pid;
+            p.workerKind = workerKind;
+            p.workerExitFile = exitFile;
+            p.workerStartedAt = new Date().toISOString();
+            p.workerBaseSha = fresh?.headSha ?? null;
+            p.updatedAt = new Date().toISOString();
+          });
+        },
       });
 
       if (shuttingDown) {
         return;
       }
 
-      if (res.timedOut) {
-        await markBlocked(pr.id, `Conflict-resolver worker round ${nextRound} timed out after ${opts.timeoutSec}s`);
-        return;
-      }
-      if (res.code !== 0) {
-        await markBlocked(
-          pr.id,
-          `Conflict-resolver worker round ${nextRound} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
-        );
-        return;
-      }
-
-      if (await checkConflicts(worktreePath)) {
-        await markBlocked(pr.id, `Git conflict still present in worktree after rebase round ${nextRound}`);
-        return;
-      }
-
-      let newSha = '';
-      try {
-        const headRes = await execGit(['rev-parse', 'HEAD'], worktreePath);
-        if (headRes.code === 0) {
-          newSha = (headRes.stdout || '').trim();
-        }
-      } catch {
-        newSha = '';
-      }
-      if (!newSha || newSha === prState.headSha) {
-        await markBlocked(
-          pr.id,
-          `Conflict-resolver worker round ${nextRound} exited 0 without pushing a new commit (head still ${prState.headSha?.slice(0, 7)})`,
-        );
-        return;
-      }
-
-      log('info', pr.id, `Rebase round ${nextRound} pushed ${newSha.slice(0, 7)}; resuming review polling`);
-      await stateStore.update((s) => {
-        const p = s.prs[pr.id];
-        p.status = 'awaiting_review';
-        p.headSha = newSha;
-        p.triggeredReviewSha = null;
-        p.mergeAttempted = false;
-        p.lastError = null;
-        p.finishedAt = null;
-        p.updatedAt = new Date().toISOString();
-      });
+      await finalizeRebaseFlow(pr, res, worktreePath);
     } catch (err) {
       if (!shuttingDown) {
         await markBlocked(pr.id, err.message || String(err));
@@ -3063,14 +3499,50 @@ export async function runOrchestrator({
     }
   }
 
+  let detachRequested = false;
+  let detachedWorkerCount = 0;
+  const killWorkerTree = (pid, signal) => {
+    try {
+      // Negative pid targets the detached wrapper's process group.
+      process.kill(-pid, signal);
+    } catch {
+      try {
+        if (pid) {
+          process.kill(pid, signal);
+        }
+      } catch {
+        // already gone
+      }
+    }
+  };
+  const killTrackedWorkers = (signal) => {
+    const snapNow = stateStore.getSnapshot();
+    for (const prId of activeWorkers.keys()) {
+      const pid = snapNow.prs[prId]?.workerPid;
+      if (pid) {
+        killWorkerTree(pid, signal);
+      }
+    }
+  };
+
   const handleSignal = (sig) => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
     shutdownSignal = sig;
-    log('warn', 'orchestrator', `Received ${sig}; stopping new dispatches and terminating active workers...`);
     abortController.abort();
+    if (sig === 'SIGUSR1') {
+      detachRequested = true;
+      detachedWorkerCount = activeWorkers.size;
+      log(
+        'warn',
+        'orchestrator',
+        `Received SIGUSR1; detaching with ${detachedWorkerCount} active worker(s) (workers keep running)`,
+      );
+      return;
+    }
+    log('warn', 'orchestrator', `Received ${sig}; stopping new dispatches and terminating active workers...`);
     for (const child of activeChildren) {
       try {
         child.kill('SIGTERM');
@@ -3078,6 +3550,7 @@ export async function runOrchestrator({
         // ignore
       }
     }
+    killTrackedWorkers('SIGTERM');
     const forceKill = setTimeout(() => {
       for (const child of activeChildren) {
         try {
@@ -3086,6 +3559,7 @@ export async function runOrchestrator({
           // ignore
         }
       }
+      killTrackedWorkers('SIGKILL');
     }, 5000);
     forceKill.unref();
   };
@@ -3093,11 +3567,15 @@ export async function runOrchestrator({
   if (!deps.disableSignalHandlers) {
     process.on('SIGINT', handleSignal);
     process.on('SIGTERM', handleSignal);
+    process.on('SIGUSR1', handleSignal);
   }
 
   try {
     // Skip implementation for PRs GitHub already knows about.
     await reconcilePendingPrsWithGitHub();
+
+    // Adopt workers left running by a previous orchestrator process.
+    await adoptInFlightWorkers();
 
     while (!shuttingDown) {
       dispatchReadyPrs();
@@ -3133,10 +3611,15 @@ export async function runOrchestrator({
     if (!deps.disableSignalHandlers) {
       process.off('SIGINT', handleSignal);
       process.off('SIGTERM', handleSignal);
+      process.off('SIGUSR1', handleSignal);
     }
   }
 
   const finalState = stateStore.getSnapshot();
+  if (detachRequested) {
+    log('warn', 'orchestrator', `Detached with ${detachedWorkerCount} active worker(s)`);
+    return { state: finalState, shutdownSignal, detached: true, detachedWorkers: detachedWorkerCount };
+  }
   return { state: finalState, shutdownSignal };
 }
 
@@ -3145,6 +3628,11 @@ export async function runOrchestrator({
 // ---------------------------------------------------------------------------
 
 async function main(argv = process.argv.slice(2)) {
+  const wrapperIdx = argv.indexOf('--internal-worker-wrapper');
+  if (wrapperIdx >= 0) {
+    await runInternalWorkerWrapper(argv[wrapperIdx + 1]);
+    return 0;
+  }
   const opts = parseCliArgs(argv);
   if (opts.help) {
     printUsage(process.stdout);
@@ -3225,7 +3713,7 @@ async function main(argv = process.argv.slice(2)) {
     );
 
     const gitMutex = new AsyncMutex();
-    const { state, shutdownSignal } = await runOrchestrator({
+    const { state, shutdownSignal, detached } = await runOrchestrator({
       opts,
       dag,
       planSlices,
@@ -3238,6 +3726,9 @@ async function main(argv = process.argv.slice(2)) {
 
     process.stdout.write(`\n${formatStatusTable(state)}\n`);
 
+    if (detached) {
+      return 0;
+    }
     if (shutdownSignal === 'SIGINT') {
       return 130;
     }

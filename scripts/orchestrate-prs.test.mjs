@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -29,6 +29,9 @@ import {
   assertPrModels,
   formatStatusTable,
   getReadyPrs,
+  isProcessAlive,
+  normalizeExitResult,
+  readExitFile,
   resolvePrModel,
   loadPlanSlices,
   markPrReady,
@@ -3463,6 +3466,362 @@ describe('Automatic rebase and conflict recovery', () => {
       assert.deepEqual(workerCalls, []);
       assert.equal(state.prs['pr-1'].status, 'blocked');
       assert.match(state.prs['pr-1'].lastError, /disabled/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+describe('Detached worker wrapper and crash-resilient adoption', () => {
+  it('writes an atomic exit.json on normal exit and on timeout', async () => {
+    const dir = await makeTempDir();
+    try {
+      const runsDir = path.join(dir, 'runs');
+      await fsp.mkdir(runsDir, { recursive: true });
+
+      // Normal exit: child prints to the log and exits 3.
+      const okSpec = {
+        command: process.execPath,
+        args: ['-e', 'console.log("hello-from-worker"); process.exit(3);'],
+        cwd: dir,
+        logPath: path.join(dir, 'ok.log'),
+        timeoutSec: 30,
+        configContent: '{}',
+        exitFile: path.join(runsDir, 'ok.exit.json'),
+      };
+      const okSpecPath = path.join(runsDir, 'ok.spec.json');
+      await fsp.writeFile(okSpecPath, JSON.stringify(okSpec));
+      await execFileAsync(process.execPath, [SCRIPT_PATH, '--internal-worker-wrapper', okSpecPath]);
+
+      const okExit = JSON.parse(await fsp.readFile(okSpec.exitFile, 'utf8'));
+      assert.equal(okExit.code, 3);
+      assert.equal(okExit.signal, null);
+      assert.equal(okExit.timedOut, false);
+      assert.ok(typeof okExit.pid === 'number');
+      assert.ok(typeof okExit.finishedAt === 'string');
+      assert.match(await fsp.readFile(okSpec.logPath, 'utf8'), /hello-from-worker/);
+      assert.deepEqual(await fsp.readdir(runsDir), ['ok.exit.json', 'ok.spec.json']);
+
+      // Timeout: child sleeps past timeoutSec; wrapper SIGTERMs then SIGKILLs it.
+      const slowSpec = {
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => {}, 60000);'],
+        cwd: dir,
+        logPath: path.join(dir, 'slow.log'),
+        timeoutSec: 1,
+        configContent: '{}',
+        exitFile: path.join(runsDir, 'slow.exit.json'),
+      };
+      const slowSpecPath = path.join(runsDir, 'slow.spec.json');
+      await fsp.writeFile(slowSpecPath, JSON.stringify(slowSpec));
+      await execFileAsync(process.execPath, [SCRIPT_PATH, '--internal-worker-wrapper', slowSpecPath]);
+
+      const slowExit = JSON.parse(await fsp.readFile(slowSpec.exitFile, 'utf8'));
+      assert.equal(slowExit.timedOut, true);
+      assert.ok(slowExit.signal === 'SIGTERM' || slowExit.signal === 'SIGKILL');
+
+      // Helpers used by the adoption path agree with the on-disk format.
+      assert.deepEqual(await readExitFile(slowSpec.exitFile), slowExit);
+      assert.equal(normalizeExitResult(slowExit).timedOut, true);
+      assert.equal(await readExitFile(path.join(runsDir, 'missing.exit.json')), null);
+      assert.equal(await readExitFile(okSpec.logPath), null);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('adopts a live workerPid into activeWorkers and finalizes without re-running opencode', async () => {
+    const dir = await makeTempDir();
+    const timers = new Set();
+    let liveChild = null;
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const runsDir = path.join(stateDir, 'runs');
+      await fsp.mkdir(runsDir, { recursive: true });
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+
+      // A live "worker": writes a successful exit file after ~1s, then sleeps.
+      const exitFile = path.join(runsDir, 'pr-1.exit.json');
+      liveChild = spawn(
+        process.execPath,
+        ['-e', `setTimeout(() => { require('fs').writeFileSync(${JSON.stringify(exitFile)}, JSON.stringify({ pid: process.pid, code: 0, signal: null, timedOut: false, error: null, finishedAt: new Date().toISOString() })); }, 1000); setTimeout(() => {}, 30000);`],
+        { stdio: 'ignore', detached: true },
+      );
+      liveChild.unref();
+
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'adopt-live', repo: 'demo' });
+      initial.prs['pr-1'].status = 'implementing';
+      initial.prs['pr-1'].workerPid = liveChild.pid;
+      initial.prs['pr-1'].workerKind = 'implement';
+      initial.prs['pr-1'].workerExitFile = exitFile;
+      initial.prs['pr-1'].workerStartedAt = new Date().toISOString();
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      const workerCalls = [];
+      const events = [];
+      const failAfterMs = (ms, message) =>
+        new Promise((_, reject) => {
+          const t = setTimeout(() => {
+            timers.delete(t);
+            reject(new Error(message));
+          }, ms);
+          timers.add(t);
+        });
+
+      const runPromise = runOrchestrator({
+        opts: {
+          slug: 'adopt-live',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: (level, scope, message) => {
+          if (/Adopting live/.test(message)) {
+            events.push(`adopted:${scope}`);
+          }
+        },
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('adopted worker already has a worktree; must not re-prepare');
+          },
+          runOpenCodeWorker: async ({ prId }) => {
+            workerCalls.push(prId);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 901, headRefOid: 'sha-adopted', isDraft: false }),
+          fetchPrReviews: async () => [
+            { id: 9001, commit_id: 'sha-adopted', state: 'APPROVED', body: 'LGTM', user: { login: 'reviewer' }, submitted_at: '2026-01-01T00:05:00Z' },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      const { state } = await Promise.race([runPromise, failAfterMs(20000, 'adopted worker never finalized')]);
+
+      assert.deepEqual(workerCalls, [], 'no duplicate worker may spawn for the adopted PR');
+      assert.deepEqual(events, ['adopted:pr-1']);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+      assert.equal(state.prs['pr-1'].prNumber, 901);
+      assert.equal(state.prs['pr-1'].workerPid, null);
+    } finally {
+      for (const t of timers) {
+        clearTimeout(t);
+      }
+      timers.clear();
+      if (liveChild && isProcessAlive(liveChild.pid)) {
+        try {
+          process.kill(liveChild.pid, 'SIGKILL');
+        } catch {}
+      }
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('finalizes a dead workerPid with code 0 immediately without re-running opencode', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+
+      // A worker that already exited 0 while the orchestrator was down.
+      const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+      await new Promise((resolve) => dead.on('close', resolve));
+      const exitFile = path.join(stateDir, 'runs', 'pr-1.exit.json');
+      await fsp.mkdir(path.dirname(exitFile), { recursive: true });
+      await fsp.writeFile(
+        exitFile,
+        JSON.stringify({ pid: dead.pid, code: 0, signal: null, timedOut: false, error: null, finishedAt: new Date().toISOString() }),
+      );
+
+      const initial = reconcileStateOnResume(null, dag, { slug: 'adopt-dead', repo: 'demo' });
+      initial.prs['pr-1'].status = 'implementing';
+      initial.prs['pr-1'].workerPid = dead.pid;
+      initial.prs['pr-1'].workerKind = 'implement';
+      initial.prs['pr-1'].workerExitFile = exitFile;
+      initial.prs['pr-1'].workerStartedAt = new Date().toISOString();
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      const workerCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'adopt-dead',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            throw new Error('finished worker needs no worktree prep');
+          },
+          runOpenCodeWorker: async ({ prId }) => {
+            workerCalls.push(prId);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 902, headRefOid: 'sha-done', isDraft: false }),
+          fetchPrReviews: async () => [
+            { id: 9002, commit_id: 'sha-done', state: 'APPROVED', body: 'LGTM', user: { login: 'reviewer' }, submitted_at: '2026-01-01T00:05:00Z' },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.deepEqual(workerCalls, []);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+      assert.equal(state.prs['pr-1'].prNumber, 902);
+      assert.equal(state.prs['pr-1'].workerPid, null);
+      assert.equal(state.prs['pr-1'].workerExitFile, null);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('SIGUSR1 releases the lock and exits 0 with worker PIDs preserved', async () => {
+    const dir = await makeTempDir();
+    try {
+      const lockPath = path.join(dir, 'orchestrator.lock');
+      await acquirePidLock(lockPath, { pid: process.pid });
+
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [], base: 'main' }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const wt = path.join(dir, 'wt', 'pr-1');
+      await fsp.mkdir(wt, { recursive: true });
+
+      // A live worker that never writes its exit file (keeps running).
+      const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000);'], {
+        stdio: 'ignore',
+        detached: true,
+      });
+      liveChild.unref();
+
+      const initial = reconcileStateOnResume(null, dag, { slug: 'detach', repo: 'demo' });
+      initial.prs['pr-1'].status = 'implementing';
+      initial.prs['pr-1'].workerPid = liveChild.pid;
+      initial.prs['pr-1'].workerKind = 'implement';
+      initial.prs['pr-1'].workerExitFile = path.join(stateDir, 'runs', 'pr-1.exit.json');
+      initial.prs['pr-1'].worktreePath = wt;
+      await stateStore.saveInitial(initial);
+
+      const logs = [];
+      const runPromise = runOrchestrator({
+        opts: {
+          slug: 'detach',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxRebaseRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'test/model',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: (level, scope, message) => {
+          logs.push(`[${level}] [${scope}] ${message}`);
+        },
+        deps: {
+          // NOTE: signal handlers enabled so SIGUSR1 detaches mid-run.
+          prepareWorktree: async () => {
+            throw new Error('must not dispatch while detaching');
+          },
+          runOpenCodeWorker: async () => {
+            throw new Error('must not spawn while detaching');
+          },
+        },
+      });
+
+      setTimeout(() => {
+        process.kill(process.pid, 'SIGUSR1');
+      }, 500);
+
+      const { state, detached } = await runPromise;
+      assert.equal(detached, true);
+      assert.ok(
+        logs.some((l) => /Detached with 1 active worker/.test(l)),
+        `expected detach log, got: ${logs.join(' | ')}`,
+      );
+
+      // Mimic main()'s finally: release the lock, then assert state + liveness.
+      await releasePidLock(lockPath, process.pid);
+      assert.equal(fs.existsSync(lockPath), false);
+      const snap = stateStore.getSnapshot();
+      assert.equal(snap.prs['pr-1'].status, 'implementing');
+      assert.equal(snap.prs['pr-1'].workerPid, liveChild.pid);
+      assert.equal(isProcessAlive(liveChild.pid), true, 'detached worker must keep running');
+
+      try {
+        process.kill(liveChild.pid, 'SIGKILL');
+      } catch {}
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }
