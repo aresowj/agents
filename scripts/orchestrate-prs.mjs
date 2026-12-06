@@ -1608,7 +1608,13 @@ async function runOpenCodeWorker({
     };
 
     child.on('error', (err) => {
-      finish(1, null, err);
+      // Spawn failure (missing binary or cwd): record exactly what failed in
+      // the PR log so lastError is never a bare `code -2`.
+      const detail = `opencode spawn failed: ${err.message} (code=${err.code} bin=${opencodeBin} cwd=${worktreePath})`;
+      logHandle
+        .write(`\n!!!!! [${formatTimestamp()}] ${detail}\n`)
+        .catch(() => {})
+        .then(() => finish(1, null, err));
     });
     child.on('close', (code, signal) => {
       finish(code, signal, null);
@@ -2205,10 +2211,32 @@ export async function runOrchestrator({
 
     const ownNotePath = path.join(notesDir, `${pr.id}.md`);
     const logPath = path.join(logsDir, `${pr.id}.log`);
-    const worktreePath =
+    let worktreePath =
       prState.worktreePath || path.join(opts.worktreeRoot, `${repoInfo.name}-${opts.slug}-${pr.id}`);
 
     try {
+      // The worktree may have been removed between runs (or never created on
+      // this machine): re-create it before spawning the fix worker so
+      // `opencode run` never fails with ENOENT on a missing cwd.
+      if (!worktreePath || !fs.existsSync(worktreePath)) {
+        log('info', pr.id, `Worktree missing at ${worktreePath || '(unset)'}; re-creating before fix round ${nextRound}`);
+        const prepared = await prepareWt({
+          repoRoot: repoInfo.root,
+          repoName: repoInfo.name,
+          slug: opts.slug,
+          pr,
+          dagById,
+          worktreeRoot: opts.worktreeRoot,
+          gitMutex,
+        });
+        worktreePath = prepared.worktreePath;
+        await stateStore.update((s) => {
+          const p = s.prs[pr.id];
+          p.worktreePath = worktreePath;
+          p.updatedAt = new Date().toISOString();
+        });
+      }
+
       await stateStore.update((s) => {
         const p = s.prs[pr.id];
         p.status = 'fixing';

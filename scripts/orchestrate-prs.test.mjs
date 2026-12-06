@@ -2106,3 +2106,105 @@ describe('Worktree-safe repo name (resolveRepoInfo)', () => {
     }
   });
 });
+describe('Fix-flow worktree recovery (ENOENT)', () => {
+  it('re-creates a missing worktree via prepareWorktree before spawning the fix worker', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'fix-wt', repo: 'demo' });
+      // Simulate a deleted worktree: path recorded in state but absent on disk.
+      initial.prs['pr-1'].status = 'awaiting_review';
+      initial.prs['pr-1'].prNumber = 55;
+      initial.prs['pr-1'].headSha = 'sha-1';
+      initial.prs['pr-1'].worktreePath = path.join(dir, 'wt-gone', 'pr-1');
+      await stateStore.saveInitial(initial);
+
+      const events = [];
+      let fixPushed = false;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'fix-wt',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => {
+            events.push('prepare');
+            const fresh = path.join(dir, 'wt', 'pr-1');
+            await fsp.mkdir(fresh, { recursive: true });
+            return { worktreePath: fresh, baseBranch: 'main', baseRef: 'origin/main', existed: false };
+          },
+          runOpenCodeWorker: async () => {
+            events.push('worker');
+            fixPushed = true;
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({
+            number: 55,
+            headRefOid: fixPushed ? 'sha-2' : 'sha-1',
+            isDraft: false,
+          }),
+          fetchPrReviews: async () =>
+            fixPushed
+              ? [
+                  {
+                    id: 3002,
+                    commit_id: 'sha-2',
+                    state: 'APPROVED',
+                    body: 'LGTM',
+                    user: { login: 'reviewer' },
+                    submitted_at: '2026-01-01T00:06:00Z',
+                  },
+                ]
+              : [
+                  {
+                    id: 3001,
+                    commit_id: 'sha-1',
+                    state: 'CHANGES_REQUESTED',
+                    body: 'Fix it',
+                    user: { login: 'bot' },
+                    submitted_at: '2026-01-01T00:01:00Z',
+                  },
+                ],
+          fetchPrReviewComments: async () => [],
+          fetchPrDiff: async () => '+fix\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      // prepareWorktree ran first to re-create the missing worktree, then the worker spawned.
+      assert.deepEqual(events, ['prepare', 'worker']);
+      assert.equal(state.prs['pr-1'].worktreePath, path.join(dir, 'wt', 'pr-1'));
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
