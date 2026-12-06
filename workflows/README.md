@@ -12,7 +12,7 @@ plan directory, e.g. `tasks/my-plan`):
 - validates the DAG (no cycles, no duplicate branches, non-empty scopes),
 - fans ready PRs out in parallel (default `concurrency = 2`) with one
   isolated worktree per PR,
-- runs minimal-context implementation workers that open draft PRs via `gh`,
+- runs minimal-context implementation workers that open ready-for-review PRs via `gh` (never drafts — only once verify is green, everything is committed and pushed, and no more first-round commits are expected),
 - polls `on-demand-pr-review.yml` per PR (handling the 15-minute
   `synchronize` debounce) with fresh fix-round agents on
   `CHANGES_REQUESTED` (default `maxFixRounds = 3`),

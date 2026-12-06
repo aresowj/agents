@@ -34,7 +34,7 @@ const onlyFilter = args.only && args.only.length > 0 ? args.only : null;
 // "## Shared invariants" section, which workers also read).
 const INVARIANTS = [
   'Implement strictly inside your owned file scope; touch nothing else.',
-  'Every change: run the verify command green before push. Open/update the PR as a draft with gh; conventional-commit messages.',
+  'Every change: run the verify command green before push. Open/update the PR directly as ready for review (never --draft) — but only once it is really ready: verify green, all scope files committed and pushed, and no more commits expected for the first round before a reviewer comes in; conventional-commit messages.',
   'NEVER run git fetch / worktree add-remove / branch (the orchestrator serializes those), never touch workflow state JSON, never write another PR notes file.'
 ];
 
@@ -120,7 +120,7 @@ function implementPrompt(p, setup, planPath) {
   lines.push('Your ONLY writable handoff file: ' + setup.stateDir + '/notes/' + p.id.toLowerCase() + '.md (max 15 lines).');
   lines.push('OWNED FILE SCOPE (implement strictly inside these; touch nothing else): ' + p.scope.join(', '));
   lines.push('Guardrails: ' + INVARIANTS.join(' | '));
-  lines.push('Steps: 1) implement the fix; 2) run: ' + (p.verify || 'npm run typecheck') + '; 3) git add (scope only), commit, git push -u origin ' + p.branch + '; 4) gh pr create --draft (or update the existing PR) with --base ' + setup.prBase[p.id] + '; 5) write the <15-line summary to your handoff file (status, files, tests, PR URL).');
+  lines.push('Steps: 1) implement the fix; 2) run: ' + (p.verify || 'npm run typecheck') + '; 3) git add (scope only), commit, git push -u origin ' + p.branch + '; 4) open the PR directly as ready for review with gh pr create (or update the existing PR) and --base ' + setup.prBase[p.id] + ' — never --draft — but only once it is really ready: verify green, everything committed and pushed, no more commits expected for the first round before a reviewer comes in; 5) write the <15-line summary to your handoff file (status, files, tests, PR URL).');
   lines.push('Return the JSON result.');
   return lines.join('\n');
 }
