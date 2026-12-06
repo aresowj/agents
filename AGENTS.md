@@ -17,7 +17,7 @@ git -C ~/agents pull --ff-only origin main
 - `scripts/check-global-rules.sh` — pre-commit guard that keeps `global/` free of machine names, user names, and absolute paths.
 - `scripts/install-worker-link.sh`, `scripts/run-worker.sh` — the headless worker wrapper and its PATH link.
 - `agents/` — subagent definitions. Each has `<name>.toml` for Codex and `<name>.md` for Claude Code.
-- `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`).
+- `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`, `orchestrator-plan`).
 - `workflows/` — reusable OpenChamber `openchamber_workflow` scripts (see `workflows/README.md`). Copy one into `<repo>/.openchamber/workflows/` (or via `workflow.save`) and start it from the Workflows panel.
 - `claude/` — Claude Code user settings mirrored from `~/.claude/settings.json`, including the default subagent model.
 - `extensions/lazy-tools/` — Pi extension (Node.js, TypeScript). Defers heavyweight tool groups behind `search_tools` to keep system prompts small. Its rules module is covered by `npm test`.
@@ -86,6 +86,9 @@ For any question about this codebase, call a Repowise tool first (get_answer for
 - Never re-run a command to see omitted output; expand the marker instead.
 - For structure-level questions about a large indexed file ("what's in here", "which function handles X"), `get_context(["path"], include=["skeleton"])` returns the file with bodies elided (every signature plus the bodies of the most central symbols) at a fraction of the cost of a full Read.
 <!-- REPOWISE_DISTILL:END -->
+
+## Multi-PR Orchestration Plans
+When preparing or exporting a multi-PR plan for `scripts/orchestrate-prs.mjs`, load and follow `skills/orchestrator-plan/SKILL.md` to emit `tasks/<slug>/dag.json` and `tasks/<slug>/plan.md` validated with `--dry-run`.
 
 ## Pre-commit verification
 
