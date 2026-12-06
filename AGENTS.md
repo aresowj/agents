@@ -18,6 +18,7 @@ git -C ~/agents pull --ff-only origin main
 - `scripts/install-worker-link.sh`, `scripts/run-worker.sh` — the headless worker wrapper and its PATH link.
 - `agents/` — subagent definitions. Each has `<name>.toml` for Codex and `<name>.md` for Claude Code.
 - `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`).
+- `workflows/` — reusable OpenChamber `openchamber_workflow` scripts (see `workflows/README.md`). Copy one into `<repo>/.openchamber/workflows/` (or via `workflow.save`) and start it from the Workflows panel.
 - `claude/` — Claude Code user settings mirrored from `~/.claude/settings.json`, including the default subagent model.
 - `extensions/lazy-tools/` — Pi extension (Node.js, TypeScript). Defers heavyweight tool groups behind `search_tools` to keep system prompts small. Its rules module is covered by `npm test`.
 - `opencode/` — user-scope OpenCode config: the Repowise MCP entry. See [`opencode/README.md`](opencode/README.md).
