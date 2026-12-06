@@ -327,7 +327,7 @@ export function validateDag(rawDag) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new Error(`DAG entry at index ${i} must be an object`);
     }
-    const { id, branch, dependsOn, base, model, effort } = entry;
+    const { id, branch, dependsOn, base, model, effort, prNumber } = entry;
 
     if (typeof id !== 'string' || !SAFE_ID_RE.test(id) || id.includes('..')) {
       throw new Error(`DAG entry at index ${i} has invalid id "${id}"`);
@@ -368,6 +368,13 @@ export function validateDag(rawDag) {
     if (base !== undefined && (typeof base !== 'string' || !base.trim() || /\s/.test(base))) {
       throw new Error(`PR "${id}" has invalid base branch "${base}"`);
     }
+
+    if (
+      prNumber !== undefined &&
+      (typeof prNumber !== 'number' || !Number.isInteger(prNumber) || prNumber <= 0)
+    ) {
+      throw new Error(`PR "${id}" has invalid prNumber "${prNumber}": must be a positive integer`);
+    }
     if (model !== undefined && typeof model !== 'string') {
       throw new Error(`PR "${id}" has invalid model: must be a string`);
     }
@@ -382,6 +389,7 @@ export function validateDag(rawDag) {
       base: base ? base.trim() : undefined,
       model: model ? model.trim() : undefined,
       effort: effort ? effort.trim() : undefined,
+      prNumber: prNumber !== undefined ? prNumber : undefined,
     });
   }
 
@@ -794,7 +802,7 @@ export function createInitialPrState(pr) {
     dependsOn: [...pr.dependsOn],
     base: pr.base || null,
     status: 'pending',
-    prNumber: null,
+    prNumber: pr.prNumber ?? null,
     headSha: null,
     worktreePath: null,
     reviewRounds: 0,
@@ -834,6 +842,9 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     existing.branch = pr.branch;
     existing.dependsOn = [...pr.dependsOn];
     existing.base = pr.base || null;
+    if (pr.prNumber !== undefined) {
+      existing.prNumber = pr.prNumber;
+    }
 
     // Backwards-compatible resume: map legacy state names to the new lifecycle.
     if (existing.status === 'running') {
@@ -1664,6 +1675,49 @@ export async function fetchPrMergeState(repoRoot, prNumber) {
   return String(parsed.state || '').toUpperCase() || null;
 }
 
+export async function fetchAnyPrForBranch(repoRoot, branch) {
+  const res = await runCmd(
+    'gh',
+    ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,headRefOid,isDraft', '--limit', '5'],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh pr list --state all failed: ${res.stderr.trim()}`);
+  }
+  let list;
+  try {
+    list = JSON.parse(res.stdout || '[]');
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(list) || list.length === 0) {
+    return null;
+  }
+  const open = list.find((pr) => String(pr.state || '').toUpperCase() === 'OPEN');
+  if (open) {
+    return open;
+  }
+  // gh lists newest first, so the first MERGED entry is the latest one.
+  // CLOSED-but-unmerged PRs are ignored (a fresh implementation is still needed).
+  return list.find((pr) => String(pr.state || '').toUpperCase() === 'MERGED') || null;
+}
+
+export async function fetchPrByNumber(repoRoot, prNumber) {
+  const res = await runCmd(
+    'gh',
+    ['pr', 'view', String(prNumber), '--json', 'number,url,state,headRefOid,isDraft,headRefName'],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh pr view ${prNumber} failed: ${res.stderr.trim()}`);
+  }
+  try {
+    return JSON.parse(res.stdout || 'null');
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPrChecks(repoRoot, prNumber) {
   const res = await runCmd(
     'gh',
@@ -1993,6 +2047,8 @@ export async function runOrchestrator({
   const markReady = deps.markPrReady || markPrReady;
   const getPrMergeState = deps.fetchPrMergeState || fetchPrMergeState;
   const doMerge = deps.mergePr || mergePr;
+  const findPrForBranch = deps.fetchAnyPrForBranch || fetchAnyPrForBranch;
+  const getPrByNumber = deps.fetchPrByNumber || fetchPrByNumber;
   const getPrChecks = deps.fetchPrChecks || fetchPrChecks;
   const hasCommitsAhead =
     deps.hasCommitsAhead ||
@@ -2557,6 +2613,99 @@ export async function runOrchestrator({
     }
   }
 
+  // Startup reconciliation: a pending PR that already exists on GitHub skips
+  // implementation entirely (MERGED -> merged; OPEN -> awaiting_review, or
+  // pr_opened for drafts so the draft-ready promotion still runs).
+  async function reconcilePendingPrsWithGitHub() {
+    for (const pr of dag) {
+      if (shuttingDown) {
+        return;
+      }
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!st || st.status !== 'pending') {
+        continue;
+      }
+      try {
+        let info = null;
+        if (st.prNumber) {
+          const byNumber = await getPrByNumber(repoInfo.root, st.prNumber).catch(() => null);
+          if (byNumber && ['OPEN', 'MERGED'].includes(String(byNumber.state || '').toUpperCase())) {
+            const headRef = byNumber.headRefName || null;
+            if (!headRef || headRef === pr.branch) {
+              info = byNumber;
+            } else {
+              log('warn', pr.id, `Ignoring dag prNumber ${st.prNumber}: PR targets "${headRef}", not "${pr.branch}"`);
+            }
+          }
+        }
+        if (!info) {
+          info = await findPrForBranch(repoInfo.root, pr.branch).catch(() => null);
+        }
+        if (!info) {
+          continue;
+        }
+        const prState = String(info.state || '').toUpperCase();
+        if (prState === 'MERGED') {
+          log('info', pr.id, `PR #${info.number} already merged on GitHub; skipping implementation`);
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.status = 'merged';
+            p.prNumber = info.number;
+            p.headSha = info.headRefOid || p.headSha;
+            p.lastError = null;
+            p.updatedAt = new Date().toISOString();
+            p.finishedAt = p.updatedAt;
+          });
+        } else if (prState === 'OPEN') {
+          const next = info.isDraft ? 'pr_opened' : 'awaiting_review';
+          log('info', pr.id, `Found existing ${info.isDraft ? 'draft ' : ''}PR #${info.number} on GitHub; skipping implementation`);
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.status = next;
+            p.prNumber = info.number;
+            p.headSha = info.headRefOid || p.headSha;
+            p.triggeredReviewSha = null;
+            p.lastError = null;
+            p.updatedAt = new Date().toISOString();
+          });
+        }
+        // CLOSED-unmerged (or anything else): leave pending so a worker implements it.
+      } catch (err) {
+        log('warn', pr.id, `GitHub reconciliation failed (will implement normally): ${err.message}`);
+      }
+    }
+  }
+
+  // Advance reconciled draft PRs (pr_opened with no implement run) into review polling.
+  async function promotePrOpenedPrs() {
+    const snap = stateStore.getSnapshot();
+    const candidates = dag.filter(
+      (pr) => snap.prs[pr.id]?.status === 'pr_opened' && !activeWorkers.has(pr.id),
+    );
+    for (const pr of candidates) {
+      if (shuttingDown) {
+        return;
+      }
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!st || st.status !== 'pr_opened' || !st.prNumber) {
+        continue;
+      }
+      try {
+        const worktreePath =
+          st.worktreePath || path.join(opts.worktreeRoot, `${repoInfo.name}-${opts.slug}-${pr.id}`);
+        const headSha = await promotePrOpenedToAwaitingReview(pr, worktreePath);
+        if (headSha) {
+          log('info', pr.id, `Existing PR #${st.prNumber} entering review polling at ${headSha.slice(0, 7)}`);
+        }
+      } catch (err) {
+        if (!shuttingDown) {
+          await markBlocked(pr.id, err.message || String(err));
+        }
+      }
+    }
+  }
+
+
   function dispatchReadyPrs() {
     if (shuttingDown) {
       return;
@@ -2607,8 +2756,12 @@ export async function runOrchestrator({
   }
 
   try {
+    // Skip implementation for PRs GitHub already knows about.
+    await reconcilePendingPrsWithGitHub();
+
     while (!shuttingDown) {
       dispatchReadyPrs();
+      await promotePrOpenedPrs();
       await pollAwaitingReviewPrs();
       await pollMergedPrs();
       // Re-dispatch immediately in case a PR just reached its target and unlocked dependents.
