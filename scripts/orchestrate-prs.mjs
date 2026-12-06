@@ -7,15 +7,19 @@
  * each review-fix round. Requires only Node.js (>=20), git, gh, and opencode
  * (zero external npm dependencies; portable across macOS and Linux).
  *
- * Usage:
+ * Usage (plan.md + dag.json default to ~/.local/state/pr-orchestrator/<repo>/<slug>/):
  *   node scripts/orchestrate-prs.mjs \
  *     --slug auth-overhaul \
- *     --plan ./plans/auth-overhaul.md \
- *     --dag ./scripts/orchestrate-prs.dag.example.json
+ *     --model <provider/model>
+ *
+ *   # Same, with explicit overrides (directory plans also supported):
+ *   node scripts/orchestrate-prs.mjs \
+ *     --slug auth-overhaul --model <provider/model> \
+ *     --plan ./plans/auth-overhaul.md --dag ./dag.json
  *
  *   # Validate DAG, inspect execution waves and generated prompts (no side effects):
  *   node scripts/orchestrate-prs.mjs \
- *     --slug auth-overhaul --plan ./plans/auth-overhaul/ --dag ./dag.json --dry-run
+ *     --slug auth-overhaul --model <provider/model> --dry-run
  *
  *   # Inspect current progress for a slug:
  *   node scripts/orchestrate-prs.mjs --slug auth-overhaul --status
@@ -166,10 +170,13 @@ function parseNonNegativeInt(value, flagName) {
 export function printUsage(stream = process.stdout) {
   stream.write(
     [
-      'Usage: orchestrate-prs.mjs --slug <name> --plan <path> --dag <path> [options]',
+      'Usage: orchestrate-prs.mjs --slug <name> --model <provider/model> [options]',
       '',
-      'Required (except with --status):',
+      'Required:',
       '  --slug <name>              Plan identifier (safe filename characters)',
+      '',
+      'Plan inputs (default to <stateDir>/plan.md and <stateDir>/dag.json,',
+      '  stateDir = <state-root>/<repo>/<slug>; explicit flags override):',
       '  --plan <path>              Plan directory (overview.md + <pr-id>.md) or single .md file',
       '  --dag <path>               JSON file with array of PR nodes',
       '',
@@ -295,15 +302,6 @@ export function parseCliArgs(argv) {
   }
   if (!SAFE_ID_RE.test(opts.slug) || opts.slug.includes('..')) {
     throw new Error(`Invalid --slug "${opts.slug}": must match ${SAFE_ID_RE} without ".."`);
-  }
-
-  if (!opts.status) {
-    if (!opts.plan) {
-      throw new Error('Missing required flag: --plan <path>');
-    }
-    if (!opts.dag) {
-      throw new Error('Missing required flag: --dag <path>');
-    }
   }
 
   return opts;
@@ -2831,6 +2829,13 @@ async function main(argv = process.argv.slice(2)) {
   const stateDir = path.join(opts.stateRoot, repoInfo.name, opts.slug);
   const statePath = path.join(stateDir, 'state.json');
   const lockPath = path.join(stateDir, 'orchestrator.lock');
+
+  if (!opts.plan) {
+    opts.plan = path.join(stateDir, 'plan.md');
+  }
+  if (!opts.dag) {
+    opts.dag = path.join(stateDir, 'dag.json');
+  }
 
   if (opts.status) {
     if (!fs.existsSync(statePath)) {

@@ -1735,7 +1735,11 @@ describe('CLI --dry-run and --status smoke tests', () => {
       /Invalid --until/i,
     );
     assert.throws(() => parseCliArgs(['--slug', '../escape', '--status']), /Invalid --slug/i);
-    assert.throws(() => parseCliArgs(['--slug', 'ok']), /Missing required flag: --plan/i);
+
+    const noPaths = parseCliArgs(['--slug', 'ok']);
+    assert.equal(noPaths.plan, '');
+    assert.equal(noPaths.dag, '');
+    assert.throws(() => parseCliArgs([]), /Missing required flag: --slug/i);
   });
 
   it('builds minimal implement and fix prompts without state.json', () => {
@@ -2839,6 +2843,88 @@ describe('Polling continues while fix workers run', () => {
         clearTimeout(t);
       }
       timers.clear();
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+describe('Default plan/dag in the per-slug state dir', () => {
+  it('--dry-run loads <stateDir>/plan.md and <stateDir>/dag.json when flags are omitted', async () => {
+    const dir = await makeTempDir();
+    try {
+      const repoDir = path.join(dir, 'my-repo');
+      await fsp.mkdir(repoDir, { recursive: true });
+      await execFileAsync('git', ['init'], { cwd: repoDir });
+
+      const stateRoot = path.join(dir, 'state-root');
+      const slugDir = path.join(stateRoot, 'my-repo', 'auto-paths');
+      await fsp.mkdir(slugDir, { recursive: true });
+      await fsp.writeFile(path.join(slugDir, 'plan.md'), '# Plan\n\n## pr-1\nWork.\n');
+      await fsp.writeFile(
+        path.join(slugDir, 'dag.json'),
+        JSON.stringify([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]),
+      );
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        SCRIPT_PATH,
+        '--slug',
+        'auto-paths',
+        '--model',
+        'test/model',
+        '--repo',
+        repoDir,
+        '--state-root',
+        stateRoot,
+        '--dry-run',
+      ]);
+
+      assert.match(stdout, /DRY RUN: auto-paths/);
+      assert.match(stdout, /Wave 1: pr-1/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('explicit --plan/--dag still override the state-dir defaults', async () => {
+    const dir = await makeTempDir();
+    try {
+      const repoDir = path.join(dir, 'my-repo');
+      await fsp.mkdir(repoDir, { recursive: true });
+      await execFileAsync('git', ['init'], { cwd: repoDir });
+
+      const stateRoot = path.join(dir, 'state-root');
+      const slugDir = path.join(stateRoot, 'my-repo', 'override-paths');
+      await fsp.mkdir(slugDir, { recursive: true });
+      await fsp.writeFile(path.join(slugDir, 'plan.md'), '# Ignored\n\n## pr-ignored\nNope.\n');
+      await fsp.writeFile(
+        path.join(slugDir, 'dag.json'),
+        JSON.stringify([{ id: 'pr-ignored', branch: 'feat/ignored', dependsOn: [] }]),
+      );
+
+      const planPath = path.join(dir, 'custom-plan.md');
+      await fsp.writeFile(planPath, '# Custom\n\n## pr-9\nReal work.\n');
+      const dagPath = path.join(dir, 'custom-dag.json');
+      await fsp.writeFile(dagPath, JSON.stringify([{ id: 'pr-9', branch: 'feat/9', dependsOn: [] }]));
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        SCRIPT_PATH,
+        '--slug',
+        'override-paths',
+        '--model',
+        'test/model',
+        '--repo',
+        repoDir,
+        '--state-root',
+        stateRoot,
+        '--plan',
+        planPath,
+        '--dag',
+        dagPath,
+        '--dry-run',
+      ]);
+
+      assert.match(stdout, /Wave 1: pr-9/);
+      assert.doesNotMatch(stdout, /pr-ignored/);
+    } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }
   });

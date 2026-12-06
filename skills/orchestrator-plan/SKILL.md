@@ -1,6 +1,6 @@
 ---
 name: orchestrator-plan
-description: Prepare or export a multi-PR execution plan (`tasks/<slug>/dag.json` and `tasks/<slug>/plan.md`) compatible with `scripts/orchestrate-prs.mjs`. Use during `/plan` sessions to shape disjoint PRs, or right after plan approval to emit and dry-run-validate the orchestrator files without implementing application code.
+description: Prepare or export a multi-PR execution plan (`dag.json` and `plan.md` in `~/.local/state/pr-orchestrator/<repo>/<slug>/`) compatible with `scripts/orchestrate-prs.mjs`. Use during `/plan` sessions to shape disjoint PRs, or right after plan approval to emit and dry-run-validate the orchestrator files without implementing application code.
 ---
 
 # Orchestrator Plan Skill (`scripts/orchestrate-prs.mjs`)
@@ -9,11 +9,18 @@ Prepare multi-PR plans so `scripts/orchestrate-prs.mjs` can execute each PR in a
 
 ## Mode Behavior
 - **In read-only `/plan` mode**: Design the PR breakdown to obey every contract below so no re-slicing is needed after approval.
-- **In write/build mode (export)**: Write ONLY `tasks/<slug>/dag.json` and `tasks/<slug>/plan.md`, validate with `--dry-run`, print the `tmux` launch command, and **stop**—do NOT edit application code.
+- **In write/build mode (export)**: Write ONLY `dag.json` and `plan.md` into `~/.local/state/pr-orchestrator/<repo>/<slug>/` (`<repo>` = canonical repo name, see below; pass `--state-root` to relocate, or explicit `--plan`/`--dag` to override), validate with `--dry-run`, print the `tmux` launch command, and **stop**—do NOT edit application code.
 
 ## Required Outputs
-1. `tasks/<slug>/dag.json`
-2. `tasks/<slug>/plan.md`
+1. `~/.local/state/pr-orchestrator/<repo>/<slug>/dag.json`
+2. `~/.local/state/pr-orchestrator/<repo>/<slug>/plan.md`
+
+`<repo>` is the canonical repo name derived from the parent directory of
+`git rev-parse --path-format=absolute --git-common-dir`, so linked worktrees
+resolve to the main repo's folder (e.g. run `git -C <repo> rev-parse
+--path-format=absolute --git-common-dir`, take `dirname`, then `basename`).
+`scripts/orchestrate-prs.mjs` computes the same folder as `<stateDir>` and
+defaults `--plan` to `<stateDir>/plan.md` and `--dag` to `<stateDir>/dag.json`.
 
 ## 1. `dag.json` Contract
 - Non-empty JSON array of objects:
@@ -47,12 +54,13 @@ Prepare multi-PR plans so `scripts/orchestrate-prs.mjs` can execute each PR in a
   - **Verification**: exact targeted test, lint, and typecheck commands the worker must pass before opening the PR.
 
 ## 4. Dry-Run Validation & Launch Command
-After writing both files, run:
+After writing both files into `~/.local/state/pr-orchestrator/<repo>/<slug>/`, run
+(`--plan`/`--dag` default to that folder, so they are omitted):
 ```bash
 node scripts/orchestrate-prs.mjs \
   --slug <slug> \
-  --plan tasks/<slug>/plan.md \
-  --dag tasks/<slug>/dag.json \
+  --model <provider/model> \
+  --max-steps 0 \
   --dry-run
 ```
 Fix any DAG or section-extraction errors until `--dry-run` exits `0`, then output the ready-to-run `tmux` command:
@@ -60,10 +68,10 @@ Fix any DAG or section-extraction errors until `--dry-run` exits `0`, then outpu
 tmux new -d -s <slug> '
   node scripts/orchestrate-prs.mjs \
     --slug <slug> \
-    --plan tasks/<slug>/plan.md \
-    --dag tasks/<slug>/dag.json \
+    --model <provider/model> \
+    --max-steps 0 \
     --concurrency 2 \
     --until ready_to_merge \
-    2>&1 | tee -a ~/.local/state/pr-orchestrator/sikfan-app/<slug>/orchestrator.log
+    2>&1 | tee -a ~/.local/state/pr-orchestrator/<repo>/<slug>/orchestrator.log
 '
 ```
