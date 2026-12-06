@@ -1802,6 +1802,8 @@ describe('Opt-in --auto-merge', () => {
     assert.equal(rebaseDefaults.maxRebaseRounds, 2);
     assert.equal(parseCliArgs([...base, '--max-rebase-rounds', '0']).maxRebaseRounds, 0);
     assert.throws(() => parseCliArgs([...base, '--max-rebase-rounds=-1']), /Invalid --max-rebase-rounds/i);
+    assert.equal(parseCliArgs(base).keepOpencodeSessions, false);
+    assert.equal(parseCliArgs([...base, '--keep-opencode-sessions']).keepOpencodeSessions, true);
     assert.throws(() => parseCliArgs([...base, '--max-rebase-rounds', 'abc']), /Invalid --max-rebase-rounds/i);
   });
 
@@ -3822,6 +3824,139 @@ describe('Detached worker wrapper and crash-resilient adoption', () => {
       try {
         process.kill(liveChild.pid, 'SIGKILL');
       } catch {}
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+describe('Ephemeral per-worker XDG_DATA_HOME', () => {
+  async function withFakeDataHome(dir, fn) {
+    const fakeHome = path.join(dir, 'fakehome');
+    await fsp.mkdir(path.join(fakeHome, 'opencode'), { recursive: true });
+    const realAuth = path.join(fakeHome, 'opencode', 'auth.json');
+    await fsp.writeFile(realAuth, '{"test":true}\n');
+    const prev = process.env.XDG_DATA_HOME;
+    process.env.XDG_DATA_HOME = fakeHome;
+    try {
+      return await fn({ fakeHome, realAuth });
+    } finally {
+      if (prev === undefined) {
+        delete process.env.XDG_DATA_HOME;
+      } else {
+        process.env.XDG_DATA_HOME = prev;
+      }
+    }
+  }
+
+  function probeScript(capturePath, exitCode) {
+    return (
+      'const fs=require(\'fs\');' +
+      `const cap=${JSON.stringify(capturePath)};` +
+      'const xdg=process.env.XDG_DATA_HOME||\'\';' +
+      'let auth=null;' +
+      "try{const st=fs.lstatSync(xdg+'/opencode/auth.json');auth={link:st.isSymbolicLink(),target:null};try{auth.target=fs.readlinkSync(xdg+'/opencode/auth.json');}catch(e){}}catch(e){auth={error:String((e&&e.message)||e)};}" +
+      `fs.writeFileSync(cap,JSON.stringify({xdg:xdg,auth:auth}));process.exit(${exitCode});`
+    );
+  }
+
+  async function runWrapperProbe({ dir, exitCode, timeoutSec, keepSessions }) {
+    const runsDir = path.join(dir, 'runs');
+    await fsp.mkdir(runsDir, { recursive: true });
+    const capturePath = path.join(dir, `capture-${exitCode}.json`);
+    const logPath = path.join(dir, `probe-${exitCode}.log`);
+    const exitFile = path.join(runsDir, `probe-${exitCode}.exit.json`);
+    const spec = {
+      command: process.execPath,
+      args: ['-e', probeScript(capturePath, exitCode)],
+      cwd: dir,
+      logPath,
+      timeoutSec,
+      configContent: '{}',
+      exitFile,
+      keepSessions: keepSessions === true,
+    };
+    if (!keepSessions) {
+      delete spec.keepSessions;
+    }
+    const specPath = path.join(runsDir, `probe-${exitCode}.spec.json`);
+    await fsp.writeFile(specPath, JSON.stringify(spec));
+    await execFileAsync(process.execPath, [SCRIPT_PATH, '--internal-worker-wrapper', specPath]);
+    return { capture: JSON.parse(await fsp.readFile(capturePath, 'utf8')), exit: JSON.parse(await fsp.readFile(exitFile, 'utf8')) };
+  }
+
+  function tmpWorkerDirs() {
+    return fsp.readdir(os.tmpdir()).then((entries) => entries.filter((e) => e.startsWith('opencode-worker-')));
+  }
+
+  it('isolates XDG_DATA_HOME with a linked auth.json and cleans up on exit 0 and non-zero exit', async () => {
+    const dir = await makeTempDir();
+    try {
+      await withFakeDataHome(dir, async ({ fakeHome, realAuth }) => {
+        const before = await tmpWorkerDirs();
+
+        const ok = await runWrapperProbe({ dir, exitCode: 0, timeoutSec: 30 });
+        assert.equal(ok.exit.code, 0);
+        assert.ok(ok.capture.xdg.startsWith(path.join(os.tmpdir(), 'opencode-worker-')));
+        assert.notEqual(ok.capture.xdg, fakeHome);
+        assert.equal(ok.capture.auth.link, true);
+        assert.equal(ok.capture.auth.target, realAuth);
+        assert.equal(fs.existsSync(ok.capture.xdg), false);
+
+        const failing = await runWrapperProbe({ dir, exitCode: 5, timeoutSec: 30 });
+        assert.equal(failing.exit.code, 5);
+        assert.ok(failing.capture.xdg.startsWith(path.join(os.tmpdir(), 'opencode-worker-')));
+        assert.equal(failing.capture.auth.link, true);
+        assert.equal(fs.existsSync(failing.capture.xdg), false);
+
+        const after = await tmpWorkerDirs();
+        assert.deepEqual(after, before);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans up the temp dir on worker timeout', async () => {
+    const dir = await makeTempDir();
+    try {
+      await withFakeDataHome(dir, async () => {
+        const runsDir = path.join(dir, 'runs');
+        await fsp.mkdir(runsDir, { recursive: true });
+        const logPath = path.join(dir, 'slow.log');
+        const exitFile = path.join(runsDir, 'slow.exit.json');
+        const spec = {
+          command: process.execPath,
+          args: ['-e', 'setTimeout(() => {}, 60000);'],
+          cwd: dir,
+          logPath,
+          timeoutSec: 1,
+          configContent: '{}',
+          exitFile,
+        };
+        const specPath = path.join(runsDir, 'slow.spec.json');
+        await fsp.writeFile(specPath, JSON.stringify(spec));
+        const before = await tmpWorkerDirs();
+        await execFileAsync(process.execPath, [SCRIPT_PATH, '--internal-worker-wrapper', specPath]);
+        const exit = JSON.parse(await fsp.readFile(exitFile, 'utf8'));
+        assert.equal(exit.timedOut, true);
+        const after = await tmpWorkerDirs();
+        assert.deepEqual(after, before);
+      });
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('--keep-opencode-sessions preserves the inherited XDG_DATA_HOME without temp dirs', async () => {
+    const dir = await makeTempDir();
+    try {
+      await withFakeDataHome(dir, async ({ fakeHome }) => {
+        const before = await tmpWorkerDirs();
+        const kept = await runWrapperProbe({ dir, exitCode: 0, timeoutSec: 30, keepSessions: true });
+        assert.equal(kept.exit.code, 0);
+        assert.equal(kept.capture.xdg, fakeHome);
+        assert.deepEqual(await tmpWorkerDirs(), before);
+      });
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }

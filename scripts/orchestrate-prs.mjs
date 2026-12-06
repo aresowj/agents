@@ -33,6 +33,8 @@
  *   --concurrency <n>          Max concurrent PR workers (default: 2)
  *   --max-review-rounds <n>    Max REQUEST_CHANGES fix rounds per PR (default: 3)
  *   --max-rebase-rounds <n>    Max conflict-resolver worker rounds per PR (default: 2; 0 disables resolver workers)
+ *   --keep-opencode-sessions    Keep worker sessions in the main OpenCode DB (default: off;
+ *                              workers otherwise run under an ephemeral per-worker XDG_DATA_HOME)
  *   --poll-interval-sec <n>    GitHub review poll interval in seconds (default: 60)
  *   --max-steps <n>            OpenCode agents.build.steps cap (default: 0 = uncapped;
  *                              omit steps so OpenCode v2 never triggers its forced
@@ -220,6 +222,7 @@ export function printUsage(stream = process.stdout) {
       `  --concurrency <n>          Max parallel PRs (default: ${DEFAULT_CONCURRENCY})`,
       `  --max-review-rounds <n>    Max review-fix rounds per PR (default: ${DEFAULT_MAX_REVIEW_ROUNDS})`,
       `  --max-rebase-rounds <n>    Max conflict-resolver rounds per PR (default: ${DEFAULT_MAX_REBASE_ROUNDS}; 0 disables resolver workers)`,
+      '  --keep-opencode-sessions   Keep worker sessions in the main OpenCode DB (default: off; isolated temp XDG_DATA_HOME otherwise)',
       `  --poll-interval-sec <n>    GitHub review poll interval in seconds (default: ${DEFAULT_POLL_INTERVAL_SEC})`,
       `  --max-steps <n>            OpenCode agents.build.steps cap (default: ${DEFAULT_MAX_STEPS} = uncapped; --timeout-sec is the safety cap)`,
       `  --max-fix-steps <n>        Fix-worker steps cap (default: ${DEFAULT_MAX_FIX_STEPS} = uncapped, falls back to --max-steps when unset)`,
@@ -253,6 +256,7 @@ export function parseCliArgs(argv) {
       concurrency: { type: 'string', default: String(DEFAULT_CONCURRENCY) },
       'max-review-rounds': { type: 'string', default: String(DEFAULT_MAX_REVIEW_ROUNDS) },
       'max-rebase-rounds': { type: 'string', default: String(DEFAULT_MAX_REBASE_ROUNDS) },
+      'keep-opencode-sessions': { type: 'boolean', default: false },
       'poll-interval-sec': { type: 'string', default: String(DEFAULT_POLL_INTERVAL_SEC) },
       'max-steps': { type: 'string', default: String(DEFAULT_MAX_STEPS) },
       'max-fix-steps': { type: 'string' },
@@ -308,6 +312,7 @@ export function parseCliArgs(argv) {
     concurrency: parsePositiveInt(values.concurrency, '--concurrency'),
     maxReviewRounds: parsePositiveInt(values['max-review-rounds'], '--max-review-rounds'),
     maxRebaseRounds: parseNonNegativeInt(values['max-rebase-rounds'], '--max-rebase-rounds'),
+    keepOpencodeSessions: values['keep-opencode-sessions'] === true,
     pollIntervalSec: parsePositiveInt(values['poll-interval-sec'], '--poll-interval-sec'),
     maxSteps,
     maxFixSteps,
@@ -1637,6 +1642,7 @@ async function runOpenCodeWorker({
   runsDir,
   onLaunched,
   signal,
+  keepOpencodeSessions,
 }) {
   await fsp.mkdir(path.dirname(logPath), { recursive: true });
   const config = buildOpenCodeConfig({ maxSteps, model, modelOptionsEnv });
@@ -1660,6 +1666,7 @@ async function runOpenCodeWorker({
     timeoutSec,
     configContent: JSON.stringify(config),
     exitFile,
+    keepSessions: keepOpencodeSessions === true,
   };
   await fsp.mkdir(runs, { recursive: true });
   await fsp.unlink(exitFile).catch(() => {});
@@ -2050,9 +2057,41 @@ async function fetchPrDiff(repoRoot, prNumber) {
 
 async function runInternalWorkerWrapper(specPath) {
   const spec = JSON.parse(await fsp.readFile(specPath, 'utf8'));
-  const { command, args, cwd, logPath, timeoutSec, configContent, exitFile } = spec;
+  const { command, args, cwd, logPath, timeoutSec, configContent, exitFile, keepSessions } = spec;
   await fsp.mkdir(path.dirname(logPath), { recursive: true });
   const logHandle = await fsp.open(logPath, 'a');
+
+  // Ephemeral per-worker XDG_DATA_HOME so automated runs never flood the
+  // user's main OpenCode session list. Saved provider credentials keep working
+  // via a symlinked auth.json; XDG_CONFIG_HOME is untouched so global config
+  // still loads. Opt out with --keep-opencode-sessions for debugging.
+  let tmpDataHome = null;
+  let childEnv = { ...process.env, OPENCODE_CONFIG_CONTENT: String(configContent || '{}') };
+  if (!keepSessions) {
+    tmpDataHome = await fsp.mkdtemp(path.join(os.tmpdir(), 'opencode-worker-'));
+    await fsp.mkdir(path.join(tmpDataHome, 'opencode'), { recursive: true });
+    const realDataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+    try {
+      await fsp.stat(path.join(realDataHome, 'opencode', 'auth.json'));
+      await fsp.symlink(
+        path.join(realDataHome, 'opencode', 'auth.json'),
+        path.join(tmpDataHome, 'opencode', 'auth.json'),
+      );
+    } catch {
+      // No saved credentials to link (or link failed); the worker still runs
+      // isolated and can authenticate via env-provided credentials.
+    }
+    childEnv = { ...childEnv, XDG_DATA_HOME: tmpDataHome };
+  }
+  const cleanupTmpDataHome = async () => {
+    if (tmpDataHome) {
+      const dir = tmpDataHome;
+      tmpDataHome = null;
+      try {
+        await fsp.rm(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  };
 
   let child = null;
   let timedOut = false;
@@ -2087,6 +2126,9 @@ async function runInternalWorkerWrapper(specPath) {
       await writeExitFile(result);
     } catch {}
     try {
+      await cleanupTmpDataHome();
+    } catch {}
+    try {
       await logHandle.close();
     } catch {}
     process.exit(0);
@@ -2110,7 +2152,7 @@ async function runInternalWorkerWrapper(specPath) {
   child = spawn(command, args || [], {
     cwd,
     stdio: ['ignore', logHandle.fd, logHandle.fd],
-    env: { ...process.env, OPENCODE_CONFIG_CONTENT: String(configContent || '{}') },
+    env: childEnv,
   });
 
   child.on('error', async (err) => {
@@ -2198,7 +2240,7 @@ function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }
     `Repo:          ${repoInfo.root} (${repoInfo.name})`,
     `State dir:     ${stateDir}`,
     `Worktree root: ${opts.worktreeRoot}`,
-    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} maxRebaseRounds=${opts.maxRebaseRounds ?? DEFAULT_MAX_REBASE_ROUNDS} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} maxRebaseRounds=${opts.maxRebaseRounds ?? DEFAULT_MAX_REBASE_ROUNDS} keepOpencodeSessions=${opts.keepOpencodeSessions === true} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
     '',
     'Execution Waves:',
   ];
@@ -2792,6 +2834,7 @@ export async function runOrchestrator({
         activeChildren,
         runsDir: path.join(stateDir, 'runs'),
         signal: abortController.signal,
+        keepOpencodeSessions: opts.keepOpencodeSessions === true,
         onLaunched: async ({ pid, exitFile }) => {
           const fresh = stateStore.getSnapshot().prs[pr.id];
           await stateStore.update((s) => {
@@ -2914,6 +2957,7 @@ export async function runOrchestrator({
         activeChildren,
         runsDir: path.join(stateDir, 'runs'),
         signal: abortController.signal,
+        keepOpencodeSessions: opts.keepOpencodeSessions === true,
         onLaunched: async ({ pid, exitFile }) => {
           const fresh = stateStore.getSnapshot().prs[pr.id];
           await stateStore.update((s) => {
@@ -3288,6 +3332,7 @@ export async function runOrchestrator({
         activeChildren,
         runsDir: path.join(stateDir, 'runs'),
         signal: abortController.signal,
+        keepOpencodeSessions: opts.keepOpencodeSessions === true,
         onLaunched: async ({ pid, exitFile }) => {
           const fresh = stateStore.getSnapshot().prs[pr.id];
           await stateStore.update((s) => {
