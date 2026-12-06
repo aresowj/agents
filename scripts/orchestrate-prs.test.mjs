@@ -16,13 +16,16 @@ import {
   buildImplementPrompt,
   buildOpenCodeArgs,
   buildOpenCodeConfig,
+  buildWorkflowDispatchArgs,
   computeExecutionWaves,
   evaluateReviewState,
   extractPlanSectionsFromMarkdown,
+  formatBlockingReviewFeedback,
   formatStatusTable,
   getReadyPrs,
   loadPlanSlices,
   parseCliArgs,
+  parseSlurpedJsonArray,
   reconcileStateOnResume,
   releasePidLock,
   resolveReviewWorkflow,
@@ -315,13 +318,18 @@ describe('Plan section extraction', () => {
 });
 
 describe('OPENCODE_CONFIG_CONTENT & CLI args generation', () => {
-  it('builds OpenCode v2 config with exa websearch, steps, denied question/.env, allowed .env.example/external_directory, and body.provider model options', () => {
+  it('builds OpenCode v2 config with exa websearch, steps, denied question/.env, allowed .env.example/external_directory, and direct body/settings/headers model config', () => {
     const config = buildOpenCodeConfig({
       maxSteps: 55,
       model: 'openrouter/anthropic/claude-sonnet-4',
       modelOptionsEnv: JSON.stringify({
         'openrouter/anthropic/claude-sonnet-4': {
           body: { provider: { order: ['Anthropic'], allow_fallbacks: false } },
+          headers: { 'X-Title': 'pr-orchestrator' },
+          settings: { temperature: 0.2 },
+        },
+        'openrouter/z-ai/glm-5': {
+          provider: { order: ['Z.AI'] },
         },
       }),
     });
@@ -349,12 +357,20 @@ describe('OPENCODE_CONFIG_CONTENT & CLI args generation', () => {
     );
     assert.ok(envDenyIdx >= 0 && envExampleAllowIdx > envDenyIdx, '*.env.example allow must follow *.env.* deny');
 
-    assert.deepEqual(config.providers.openrouter.models['anthropic/claude-sonnet-4'].options, {
-      body: { provider: { order: ['Anthropic'], allow_fallbacks: false } },
-    });
+    // Explicit body/headers/settings live directly on models[modelId], never under .options
+    const sonnetModel = config.providers.openrouter.models['anthropic/claude-sonnet-4'];
+    assert.equal(sonnetModel.options, undefined);
+    assert.deepEqual(sonnetModel.body, { provider: { order: ['Anthropic'], allow_fallbacks: false } });
+    assert.deepEqual(sonnetModel.headers, { 'X-Title': 'pr-orchestrator' });
+    assert.deepEqual(sonnetModel.settings, { temperature: 0.2 });
+
+    // Bare objects without body/settings/headers are wrapped under body
+    const glmModel = config.providers.openrouter.models['z-ai/glm-5'];
+    assert.equal(glmModel.options, undefined);
+    assert.deepEqual(glmModel.body, { provider: { order: ['Z.AI'] } });
   });
 
-  it('builds opencode run args with and without effort', () => {
+  it('builds opencode run args with and without effort and avoids duplicate #effort', () => {
     const withEffort = buildOpenCodeArgs({
       slug: 'my-plan',
       prId: 'pr-1',
@@ -392,11 +408,20 @@ describe('OPENCODE_CONFIG_CONTENT & CLI args generation', () => {
       'openrouter/anthropic/claude-sonnet-4',
       'do work',
     ]);
+
+    const alreadyHasEffort = buildOpenCodeArgs({
+      slug: 'my-plan',
+      prId: 'pr-3',
+      model: 'openrouter/anthropic/claude-sonnet-4#medium',
+      effort: 'high',
+      prompt: 'do work',
+    });
+    assert.equal(alreadyHasEffort[7], 'openrouter/anthropic/claude-sonnet-4#medium');
   });
 });
 
 describe('Review verdict & debounce handling', () => {
-  it('marks PR done on APPROVE or COMMENT without REQUEST_CHANGES', () => {
+  it('marks PR done on APPROVE or authorized COMMENT, and ignores premature unrelated COMMENTED while workflowEnabled', () => {
     const approved = evaluateReviewState({
       headSha: 'abc1234',
       reviews: [{ commit_id: 'abc1234', state: 'APPROVED', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' }],
@@ -405,13 +430,61 @@ describe('Review verdict & debounce handling', () => {
     assert.equal(approved.action, 'done');
     assert.equal(approved.verdict, 'APPROVE');
 
-    const commented = evaluateReviewState({
+    // Unrelated human COMMENTED review while workflowEnabled & no completed run -> must NOT mark done
+    const prematureComment = evaluateReviewState({
       headSha: 'abc1234',
-      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' }],
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit: typo?', submitted_at: '2026-01-01T00:01:00Z' }],
       workflowRuns: [],
+      workflowEnabled: true,
+      sincePushMs: 5_000,
     });
-    assert.equal(commented.action, 'done');
-    assert.equal(commented.verdict, 'COMMENT');
+    assert.equal(prematureComment.action, 'wait');
+
+    // Same COMMENTED review once review workflow completed with success -> done
+    const afterSuccess = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [{ headSha: 'abc1234', status: 'completed', conclusion: 'success' }],
+      workflowEnabled: true,
+    });
+    assert.equal(afterSuccess.action, 'done');
+    assert.equal(afterSuccess.verdict, 'COMMENT');
+
+    // Automated review marker/actor COMMENTED review -> done immediately
+    const automatedComment = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'github-actions[bot]' }, body: 'Review verdict: COMMENT', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [],
+      workflowEnabled: true,
+    });
+    assert.equal(automatedComment.action, 'done');
+    assert.equal(automatedComment.verdict, 'COMMENT');
+  });
+
+  it('parses multi-page --paginate --slurp JSON and builds --ref workflow dispatch args', () => {
+    const slurped = JSON.stringify([
+      [{ id: 1, state: 'COMMENTED' }, { id: 2, state: 'CHANGES_REQUESTED' }],
+      [{ id: 3, state: 'APPROVED' }],
+    ]);
+    assert.deepEqual(
+      parseSlurpedJsonArray(slurped).map((r) => r.id),
+      [1, 2, 3],
+    );
+    assert.deepEqual(parseSlurpedJsonArray(''), []);
+
+    assert.deepEqual(
+      buildWorkflowDispatchArgs('on-demand-pr-review.yml', 'feat/auth-1', 42),
+      ['workflow', 'run', 'on-demand-pr-review.yml', '--ref', 'feat/auth-1', '-f', 'pr_number=42'],
+    );
+  });
+
+  it('formats inline review comments with path:line into blocking review feedback', () => {
+    const feedback = formatBlockingReviewFeedback(
+      [{ id: 99, state: 'CHANGES_REQUESTED', body: 'Please fix null handling', user: { login: 'reviewer-bot' } }],
+      new Map([[99, [{ path: 'src/auth.js', line: 42, body: 'Guard against undefined token' }]]]),
+    );
+    assert.match(feedback, /Please fix null handling/);
+    assert.match(feedback, /`src\/auth\.js:42`: Guard against undefined token/);
   });
 
   it('returns request_changes on CHANGES_REQUESTED unless superseded by newer APPROVED from same reviewer', () => {
@@ -537,7 +610,7 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
 
       const shaByBranch = new Map();
       const workerCalls = [];
-      let triggeredCount = 0;
+      const dispatchedBranches = [];
 
       const { state } = await runOrchestrator({
         opts: {
@@ -565,6 +638,7 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
             worktreePath: path.join(dir, 'wt', pr.id),
             baseBranch: 'main',
             baseRef: 'origin/main',
+            existed: false,
           }),
           runOpenCodeWorker: async ({ prId, prompt }) => {
             workerCalls.push({ prId, isFix: prompt.includes('Blocking Review Feedback'), prompt });
@@ -588,6 +662,7 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
               if (sha === 'pr-1-sha-1') {
                 return [
                   {
+                    id: 501,
                     commit_id: 'pr-1-sha-1',
                     state: 'CHANGES_REQUESTED',
                     body: 'Add error handling',
@@ -597,11 +672,12 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
                 ];
               }
               // After fix push, first poll has skipped run (debounce), then approved after trigger
-              if (triggeredCount === 0) {
+              if (dispatchedBranches.length === 0) {
                 return [];
               }
               return [
                 {
+                  id: 502,
                   commit_id: 'pr-1-sha-2',
                   state: 'APPROVED',
                   body: 'Looks good',
@@ -613,6 +689,7 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
             if (prNumber === 102) {
               return [
                 {
+                  id: 503,
                   commit_id: 'pr-3-sha-1',
                   state: 'APPROVED',
                   body: 'Clean',
@@ -623,14 +700,20 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
             }
             return [];
           },
+          fetchPrReviewComments: async (_root, _prNumber, reviewId) => {
+            if (reviewId === 501) {
+              return [{ path: 'src/index.js', line: 17, body: 'Handle rejected promise' }];
+            }
+            return [];
+          },
           fetchWorkflowRuns: async (_root, _wf, branch) => {
-            if (branch === 'feat/1' && shaByBranch.get('feat/1') === 'pr-1-sha-2' && triggeredCount === 0) {
+            if (branch === 'feat/1' && shaByBranch.get('feat/1') === 'pr-1-sha-2' && dispatchedBranches.length === 0) {
               return [{ headSha: 'pr-1-sha-2', status: 'completed', conclusion: 'skipped' }];
             }
             return [];
           },
-          triggerReviewWorkflow: async () => {
-            triggeredCount += 1;
+          triggerReviewWorkflow: async (_root, _wf, _prNumber, branch) => {
+            dispatchedBranches.push(branch);
           },
           fetchPrDiff: async () => 'diff --git a/a.js b/a.js\n+console.log(1)\n',
         },
@@ -640,18 +723,88 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
       assert.equal(state.prs['pr-1'].reviewRounds, 1);
       assert.equal(state.prs['pr-2'].status, 'blocked');
       assert.equal(state.prs['pr-3'].status, 'done');
-      assert.equal(triggeredCount, 1);
+      assert.deepEqual(dispatchedBranches, ['feat/1']);
 
-      // Verify pr-1 had an implement call and a fresh fix call, and pr-3 received pr-1's note path
+      // Verify pr-1 had an implement call and a fresh fix call with inline comments, and pr-3 received pr-1's note path
       const pr1Calls = workerCalls.filter((c) => c.prId === 'pr-1');
       assert.equal(pr1Calls.length, 2);
       assert.equal(pr1Calls[0].isFix, false);
       assert.equal(pr1Calls[1].isFix, true);
       assert.match(pr1Calls[1].prompt, /Add error handling/);
+      assert.match(pr1Calls[1].prompt, /`src\/index\.js:17`: Handle rejected promise/);
 
       const pr3Call = workerCalls.find((c) => c.prId === 'pr-3');
       assert.match(pr3Call.prompt, /notes\/pr-1\.md/);
       assert.doesNotMatch(pr3Call.prompt, /state\.json/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('transitions directly to reviewing on resume when existing worktree already has an open PR with commits ahead', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'resume-pr', repo: 'demo' });
+      initial.prs['pr-1'].worktreePath = path.join(dir, 'wt', 'pr-1');
+      await stateStore.saveInitial(initial);
+
+      let workerInvocations = 0;
+
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'resume-pr',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 10,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: true,
+          }),
+          hasCommitsAhead: async () => true,
+          runOpenCodeWorker: async () => {
+            workerInvocations += 1;
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          fetchPrInfo: async () => ({ number: 88, headRefOid: 'existing-sha-1' }),
+          fetchPrReviews: async () => [
+            {
+              id: 700,
+              commit_id: 'existing-sha-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+        },
+      });
+
+      assert.equal(workerInvocations, 0, 'should skip re-running implementation worker');
+      assert.equal(state.prs['pr-1'].status, 'done');
+      assert.equal(state.prs['pr-1'].prNumber, 88);
+      assert.equal(state.prs['pr-1'].headSha, 'existing-sha-1');
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }

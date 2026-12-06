@@ -788,6 +788,30 @@ function splitProviderModel(modelStr) {
   };
 }
 
+function normalizeModelConfig(optionsObj) {
+  if (!optionsObj || typeof optionsObj !== 'object' || Array.isArray(optionsObj)) {
+    return {};
+  }
+  const hasExplicit =
+    Object.hasOwn(optionsObj, 'settings') ||
+    Object.hasOwn(optionsObj, 'headers') ||
+    Object.hasOwn(optionsObj, 'body');
+  if (hasExplicit) {
+    const out = {};
+    if (optionsObj.settings !== undefined) {
+      out.settings = structuredClone(optionsObj.settings);
+    }
+    if (optionsObj.headers !== undefined) {
+      out.headers = structuredClone(optionsObj.headers);
+    }
+    if (optionsObj.body !== undefined) {
+      out.body = structuredClone(optionsObj.body);
+    }
+    return out;
+  }
+  return { body: structuredClone(optionsObj) };
+}
+
 function setProviderModelOptions(config, providerId, modelId, optionsObj) {
   if (!config.providers) {
     config.providers = {};
@@ -801,10 +825,16 @@ function setProviderModelOptions(config, providerId, modelId, optionsObj) {
   if (!config.providers[providerId].models[modelId]) {
     config.providers[providerId].models[modelId] = {};
   }
-  config.providers[providerId].models[modelId].options = {
-    ...(config.providers[providerId].models[modelId].options || {}),
-    ...optionsObj,
-  };
+  const normalized = normalizeModelConfig(optionsObj);
+  const target = config.providers[providerId].models[modelId];
+  for (const key of ['settings', 'headers', 'body']) {
+    if (normalized[key] !== undefined) {
+      target[key] =
+        target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])
+          ? { ...target[key], ...normalized[key] }
+          : normalized[key];
+    }
+  }
 }
 
 export function buildOpenCodeConfig({ maxSteps = DEFAULT_MAX_STEPS, model = '', modelOptionsEnv = '' } = {}) {
@@ -883,7 +913,7 @@ export function buildOpenCodeArgs({ slug, prId, model = '', effort = '', prompt 
     `${slug} ${prId}`,
   ];
   if (model) {
-    const modelArg = effort ? `${model}#${effort}` : model;
+    const modelArg = effort && !model.includes('#') ? `${model}#${effort}` : model;
     args.push('--model', modelArg);
   }
   args.push(prompt);
@@ -963,6 +993,21 @@ export function buildFixPrompt({ pr, prNumber, reviewBody, prDiff, ownNotePath, 
 // Review Verdict & Debounce State Machine (Zero-Token Polling)
 // ---------------------------------------------------------------------------
 
+function isAutomatedReview(review) {
+  const actor = String(review.user?.login || review.author?.login || '').toLowerCase();
+  const body = String(review.body || '');
+  if (actor === 'github-actions[bot]') {
+    return true;
+  }
+  if (/review verdict:\s*(approve|comment|request_changes)/i.test(body)) {
+    return true;
+  }
+  if (/<!--\s*pr-review\b/i.test(body)) {
+    return true;
+  }
+  return false;
+}
+
 export function evaluateReviewState({
   headSha,
   reviews = [],
@@ -1003,6 +1048,10 @@ export function evaluateReviewState({
     ? workflowRuns.filter((run) => (run.head_sha || run.headSha) === headSha)
     : [];
   const activeRun = shaRuns.find((run) => activeStatuses.has(String(run.status || '').toLowerCase()));
+  const completedRuns = shaRuns.filter((run) => String(run.status || '').toLowerCase() === 'completed');
+  const succeededRun = completedRuns.find(
+    (run) => String(run.conclusion || '').toLowerCase() === 'success',
+  );
 
   if (activeRun) {
     return {
@@ -1027,19 +1076,31 @@ export function evaluateReviewState({
     const hasApprove = latestReviews.some(
       (r) => String(r.state || '').toUpperCase() === 'APPROVED',
     );
-    return {
-      action: 'done',
-      verdict: hasApprove ? 'APPROVE' : 'COMMENT',
-      reason: `review verdict ${hasApprove ? 'APPROVE' : 'COMMENT'} on ${headSha.slice(0, 7)}`,
-    };
+    if (hasApprove) {
+      return {
+        action: 'done',
+        verdict: 'APPROVE',
+        reason: `review verdict APPROVE on ${headSha.slice(0, 7)}`,
+      };
+    }
+
+    // Bare COMMENTED reviews: accept immediately when no review workflow is enabled,
+    // or when workflow succeeded / review matches automated review marker or actor.
+    const hasAutomatedComment = latestReviews.some((r) => isAutomatedReview(r));
+    if (!workflowEnabled || succeededRun || hasAutomatedComment) {
+      return {
+        action: 'done',
+        verdict: 'COMMENT',
+        reason: `review verdict COMMENT on ${headSha.slice(0, 7)}`,
+      };
+    }
   }
 
   if (!workflowEnabled) {
     return { action: 'wait', reason: `waiting for PR review on ${headSha.slice(0, 7)}` };
   }
 
-  // No submitted reviews yet and no active workflow run.
-  const completedRuns = shaRuns.filter((run) => String(run.status || '').toLowerCase() === 'completed');
+  // No decisive submitted reviews yet and no active workflow run.
   const hasSkippedRun = completedRuns.some(
     (run) => String(run.conclusion || '').toLowerCase() === 'skipped',
   );
@@ -1047,9 +1108,6 @@ export function evaluateReviewState({
     ['failure', 'timed_out', 'cancelled', 'action_required'].includes(
       String(run.conclusion || '').toLowerCase(),
     ),
-  );
-  const succeededRun = completedRuns.find(
-    (run) => String(run.conclusion || '').toLowerCase() === 'success',
   );
 
   if (succeededRun) {
@@ -1285,7 +1343,7 @@ async function prepareWorktree({
         if (await hasWorktreeConflicts(worktreePath)) {
           throw new BlockedError(`Existing worktree has unresolved git conflicts: ${worktreePath}`);
         }
-        return { worktreePath, baseBranch, baseRef };
+        return { worktreePath, baseBranch, baseRef, existed: true };
       }
       throw new BlockedError(`Worktree path exists but is not a git worktree: ${worktreePath}`);
     }
@@ -1336,7 +1394,7 @@ async function prepareWorktree({
       throw new BlockedError(`git worktree add failed for "${pr.id}": ${addRes.stderr.trim()}`);
     }
 
-    return { worktreePath, baseBranch, baseRef };
+    return { worktreePath, baseBranch, baseRef, existed: false };
   });
 }
 
@@ -1428,16 +1486,72 @@ async function fetchPrInfo(repoRoot, branch) {
   return Array.isArray(list) && list.length > 0 ? list[0] : null;
 }
 
+export function parseSlurpedJsonArray(stdout) {
+  const trimmed = String(stdout || '').trim();
+  if (!trimmed) {
+    return [];
+  }
+  const parsed = JSON.parse(trimmed);
+  return Array.isArray(parsed) ? parsed.flat() : [];
+}
+
+export function formatBlockingReviewFeedback(blockingReviews, commentsByReviewId = new Map()) {
+  return blockingReviews
+    .map((r) => {
+      const author = r.user?.login || r.author?.login || 'reviewer';
+      const parts = [`### Review by @${author} (${r.state})`, r.body || '(no body)'];
+      const comments = r.id != null ? commentsByReviewId.get(r.id) || [] : [];
+      if (comments.length > 0) {
+        parts.push('', '#### Inline Comments');
+        for (const c of comments) {
+          const filePath = c.path || '(unknown file)';
+          const line = c.line ?? c.original_line ?? '?';
+          parts.push(`- \`${filePath}:${line}\`: ${c.body || ''}`);
+        }
+      }
+      return parts.join('\n');
+    })
+    .join('\n\n');
+}
+
+export function buildWorkflowDispatchArgs(workflow, branch, prNumber) {
+  const args = ['workflow', 'run', workflow];
+  if (branch) {
+    args.push('--ref', branch);
+  }
+  args.push('-f', `pr_number=${prNumber}`);
+  return args;
+}
+
 async function fetchPrReviews(repoRoot, prNumber) {
   const res = await runCmd(
     'gh',
-    ['api', `repos/{owner}/{repo}/pulls/${prNumber}/reviews`, '--paginate'],
+    ['api', `repos/{owner}/{repo}/pulls/${prNumber}/reviews`, '--paginate', '--slurp'],
     { cwd: repoRoot },
   );
   if (res.code !== 0) {
     throw new Error(`gh api pulls/${prNumber}/reviews failed: ${res.stderr.trim()}`);
   }
-  return JSON.parse(res.stdout || '[]');
+  return parseSlurpedJsonArray(res.stdout);
+}
+
+async function fetchPrReviewComments(repoRoot, prNumber, reviewId) {
+  const res = await runCmd(
+    'gh',
+    [
+      'api',
+      `repos/{owner}/{repo}/pulls/${prNumber}/reviews/${reviewId}/comments`,
+      '--paginate',
+      '--slurp',
+    ],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(
+      `gh api pulls/${prNumber}/reviews/${reviewId}/comments failed: ${res.stderr.trim()}`,
+    );
+  }
+  return parseSlurpedJsonArray(res.stdout);
 }
 
 async function fetchWorkflowRuns(repoRoot, workflow, branch) {
@@ -1463,12 +1577,10 @@ async function fetchWorkflowRuns(repoRoot, workflow, branch) {
   return JSON.parse(res.stdout || '[]');
 }
 
-async function triggerReviewWorkflow(repoRoot, workflow, prNumber) {
-  const res = await runCmd(
-    'gh',
-    ['workflow', 'run', workflow, '-f', `pr_number=${prNumber}`],
-    { cwd: repoRoot },
-  );
+async function triggerReviewWorkflow(repoRoot, workflow, prNumber, branch) {
+  const res = await runCmd('gh', buildWorkflowDispatchArgs(workflow, branch, prNumber), {
+    cwd: repoRoot,
+  });
   if (res.code !== 0) {
     throw new Error(`gh workflow run ${workflow} failed: ${res.stderr.trim()}`);
   }
@@ -1626,10 +1738,20 @@ export async function runOrchestrator({
   const runWorker = deps.runOpenCodeWorker || runOpenCodeWorker;
   const getPrInfo = deps.fetchPrInfo || fetchPrInfo;
   const getPrReviews = deps.fetchPrReviews || fetchPrReviews;
+  const getPrReviewComments = deps.fetchPrReviewComments || fetchPrReviewComments;
   const getWorkflowRuns = deps.fetchWorkflowRuns || fetchWorkflowRuns;
   const dispatchWorkflow = deps.triggerReviewWorkflow || triggerReviewWorkflow;
   const getPrDiff = deps.fetchPrDiff || fetchPrDiff;
   const checkConflicts = deps.hasWorktreeConflicts || hasWorktreeConflicts;
+  const hasCommitsAhead =
+    deps.hasCommitsAhead ||
+    (async (wtPath, baseRef) => {
+      const res = await runCmd('git', ['-C', wtPath, 'rev-list', '--count', `${baseRef}..HEAD`]);
+      if (res.code !== 0) {
+        return false;
+      }
+      return Number.parseInt(res.stdout.trim(), 10) > 0;
+    });
   const getWorktreeHead =
     deps.getWorktreeHead ||
     (async (wtPath) => {
@@ -1655,9 +1777,10 @@ export async function runOrchestrator({
     const ownNotePath = path.join(notesDir, `${pr.id}.md`);
     const logPath = path.join(logsDir, `${pr.id}.log`);
     const depNotePaths = pr.dependsOn.map((depId) => path.join(notesDir, `${depId}.md`));
+    const priorWorktreePath = stateStore.getSnapshot().prs[pr.id]?.worktreePath;
 
     try {
-      const { worktreePath, baseBranch } = await prepareWt({
+      const { worktreePath, baseBranch, baseRef, existed } = await prepareWt({
         repoRoot: repoInfo.root,
         repoName: repoInfo.name,
         slug: opts.slug,
@@ -1666,6 +1789,32 @@ export async function runOrchestrator({
         worktreeRoot: opts.worktreeRoot,
         gitMutex,
       });
+
+      // If resuming an interrupted run with an existing worktree and an open PR
+      // that already has commits ahead of baseRef, skip re-running implementation.
+      if (existed || Boolean(priorWorktreePath)) {
+        const existingPr = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
+        if (existingPr && existingPr.number && (await hasCommitsAhead(worktreePath, baseRef))) {
+          const headSha = existingPr.headRefOid || (await getWorktreeHead(worktreePath));
+          log(
+            'info',
+            pr.id,
+            `Found existing open PR #${existingPr.number} at ${headSha.slice(0, 7)}; resuming directly in reviewing state`,
+          );
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.status = 'reviewing';
+            p.worktreePath = worktreePath;
+            p.prNumber = existingPr.number;
+            p.headSha = headSha;
+            p.triggeredReviewSha = null;
+            p.lastError = null;
+            p.startedAt = p.startedAt || new Date().toISOString();
+            p.updatedAt = new Date().toISOString();
+          });
+          return;
+        }
+      }
 
       await stateStore.update((s) => {
         const p = s.prs[pr.id];
@@ -1774,12 +1923,21 @@ export async function runOrchestrator({
         p.lastError = null;
       });
 
-      const reviewBody = blockingReviews
-        .map((r) => {
-          const author = r.user?.login || r.author?.login || 'reviewer';
-          return `### Review by @${author} (${r.state})\n${r.body || '(no body)'}`;
-        })
-        .join('\n\n');
+      const commentsByReviewId = new Map();
+      for (const r of blockingReviews) {
+        if (r.id != null) {
+          try {
+            const inlineComments = await getPrReviewComments(repoInfo.root, prState.prNumber, r.id);
+            if (Array.isArray(inlineComments) && inlineComments.length > 0) {
+              commentsByReviewId.set(r.id, inlineComments);
+            }
+          } catch (err) {
+            log('warn', pr.id, `Could not fetch inline comments for review ${r.id}: ${err.message}`);
+          }
+        }
+      }
+
+      const reviewBody = formatBlockingReviewFeedback(blockingReviews, commentsByReviewId);
 
       const prDiff = await getPrDiff(repoInfo.root, prState.prNumber);
       const prompt = buildFixPrompt({
@@ -1921,7 +2079,7 @@ export async function runOrchestrator({
           });
         } else if (decision.action === 'trigger_workflow' && workflowEnabled) {
           log('info', pr.id, `${decision.reason}`);
-          await dispatchWorkflow(repoInfo.root, workflowConfig.workflow, st.prNumber);
+          await dispatchWorkflow(repoInfo.root, workflowConfig.workflow, st.prNumber, pr.branch);
           await stateStore.update((s) => {
             const p = s.prs[pr.id];
             p.triggeredReviewSha = st.headSha;
@@ -2016,17 +2174,10 @@ export async function runOrchestrator({
         break;
       }
 
-      if (activeWorkers.size > 0 && !anyReviewing) {
-        await Promise.race([
-          ...activeWorkers.values(),
-          sleepAbortable(opts.pollIntervalSec * 1000, abortController.signal),
-        ]);
-      } else {
-        await Promise.race([
-          ...(activeWorkers.size > 0 ? activeWorkers.values() : []),
-          sleepAbortable(opts.pollIntervalSec * 1000, abortController.signal),
-        ]);
-      }
+      await Promise.race([
+        ...activeWorkers.values(),
+        sleepAbortable(opts.pollIntervalSec * 1000, abortController.signal),
+      ]);
     }
 
     if (activeWorkers.size > 0) {
