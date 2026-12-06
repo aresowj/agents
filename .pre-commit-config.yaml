@@ -16,3 +16,8 @@ repos:
         entry: bash scripts/check-global-rules.sh
         language: system
         files: ^global/
+      - id: check-workflows
+        name: check workflow scripts parse as the runner sees them
+        entry: node scripts/check-workflows.mjs
+        language: system
+        files: ^workflows/.*\.js$
