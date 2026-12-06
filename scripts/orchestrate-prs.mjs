@@ -1,0 +1,2171 @@
+#!/usr/bin/env node
+/**
+ * Local, zero-LLM-overhead PR DAG orchestrator for unattended tmux execution.
+ *
+ * Acts purely as a deterministic scheduler, git worktree manager, and GitHub
+ * review poller—spawning fresh `opencode run` worker sessions for each PR and
+ * each review-fix round. Requires only Node.js (>=20), git, gh, and opencode
+ * (zero external npm dependencies; portable across macOS and Linux).
+ *
+ * Usage:
+ *   node scripts/orchestrate-prs.mjs \
+ *     --slug auth-overhaul \
+ *     --plan ./plans/auth-overhaul.md \
+ *     --dag ./scripts/orchestrate-prs.dag.example.json
+ *
+ *   # Validate DAG, inspect execution waves and generated prompts (no side effects):
+ *   node scripts/orchestrate-prs.mjs \
+ *     --slug auth-overhaul --plan ./plans/auth-overhaul/ --dag ./dag.json --dry-run
+ *
+ *   # Inspect current progress for a slug:
+ *   node scripts/orchestrate-prs.mjs --slug auth-overhaul --status
+ *
+ *   # Resume and retry previously blocked PRs:
+ *   node scripts/orchestrate-prs.mjs \
+ *     --slug auth-overhaul --plan ./plans/auth-overhaul.md --dag ./dag.json --retry-blocked
+ *
+ * Optional flags:
+ *   --repo <path>              Target git repo path (default: cwd)
+ *   --concurrency <n>          Max concurrent PR workers (default: 2)
+ *   --max-review-rounds <n>    Max REQUEST_CHANGES fix rounds per PR (default: 3)
+ *   --poll-interval-sec <n>    GitHub review poll interval in seconds (default: 60)
+ *   --max-steps <n>            OpenCode agents.build.steps cap (default: 40)
+ *   --timeout-sec <n>          Per-worker child-process timeout in seconds (default: 1800)
+ *   --model <provider/model>   Default model when a DAG entry omits `model`
+ *   --effort <level>           Default reasoning effort when a DAG entry omits `effort`
+ *   --workflow <file|none>     Review workflow filename (default: on-demand-pr-review.yml;
+ *                              auto-disabled if absent in target repo, or pass "none")
+ *   --state-root <path>        Override ~/.local/state/pr-orchestrator
+ *   --worktree-root <path>     Override ~/worktrees
+ *
+ * Environment variables:
+ *   OPENCODE_BIN                 Override opencode executable path (default: opencode).
+ *   ORCHESTRATOR_MODEL_OPTIONS   Optional JSON string with per-model OpenRouter
+ *                                provider routing overrides merged into
+ *                                OPENCODE_CONFIG_CONTENT.
+ *   PR_ORCHESTRATOR_STATE_ROOT   Default override for --state-root.
+ *   PR_ORCHESTRATOR_WORKTREE_ROOT Default override for --worktree-root.
+ *
+ * State layout (outside git & worktrees):
+ *   ~/.local/state/pr-orchestrator/<repo>/<slug>/
+ *     orchestrator.lock          PID lockfile (stale PIDs auto-recovered)
+ *     state.json                 Exclusive orchestrator state (atomic writes)
+ *     notes/<pr-id>.md           Per-PR handoff note (written only by <pr-id>)
+ *     logs/<pr-id>.log           Per-PR OpenCode output log
+ */
+
+import { spawn, execFile } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs as nodeParseArgs, promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+const DEFAULT_CONCURRENCY = 2;
+const DEFAULT_MAX_REVIEW_ROUNDS = 3;
+const DEFAULT_POLL_INTERVAL_SEC = 60;
+const DEFAULT_MAX_STEPS = 40;
+const DEFAULT_TIMEOUT_SEC = 1800;
+const DEFAULT_WORKFLOW = 'on-demand-pr-review.yml';
+const DEFAULT_DEBOUNCE_GRACE_MS = 20_000;
+const MAX_DIFF_CHARS = 120_000;
+
+export class BlockedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'BlockedError';
+  }
+}
+
+export function formatTimestamp(date = new Date()) {
+  return date.toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, 'Z');
+}
+
+export function createLogger(stream = process.stdout) {
+  return function log(level, scope, message) {
+    const line = `[${formatTimestamp()}] [${level.toUpperCase()}]${scope ? ` [${scope}]` : ''} ${message}\n`;
+    stream.write(line);
+  };
+}
+
+export function sanitizeName(name) {
+  const cleaned = String(name || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'repo';
+}
+
+export function defaultStateRoot() {
+  if (process.env.PR_ORCHESTRATOR_STATE_ROOT) {
+    return path.resolve(process.env.PR_ORCHESTRATOR_STATE_ROOT);
+  }
+  const xdgState = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+  return path.join(xdgState, 'pr-orchestrator');
+}
+
+export function defaultWorktreeRoot() {
+  if (process.env.PR_ORCHESTRATOR_WORKTREE_ROOT) {
+    return path.resolve(process.env.PR_ORCHESTRATOR_WORKTREE_ROOT);
+  }
+  return path.join(os.homedir(), 'worktrees');
+}
+
+function parsePositiveInt(value, flagName) {
+  if (!/^\d+$/.test(String(value))) {
+    throw new Error(`Invalid ${flagName}: expected a positive integer, got "${value}"`);
+  }
+  const n = Number.parseInt(String(value), 10);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`Invalid ${flagName}: must be > 0, got "${value}"`);
+  }
+  return n;
+}
+
+export function printUsage(stream = process.stdout) {
+  stream.write(
+    [
+      'Usage: orchestrate-prs.mjs --slug <name> --plan <path> --dag <path> [options]',
+      '',
+      'Required (except with --status):',
+      '  --slug <name>              Plan identifier (safe filename characters)',
+      '  --plan <path>              Plan directory (overview.md + <pr-id>.md) or single .md file',
+      '  --dag <path>               JSON file with array of PR nodes',
+      '',
+      'Modes:',
+      '  --dry-run                  Validate DAG, print waves & prompts without running git/opencode',
+      '  --status                   Print compact table of state.json for --slug and exit',
+      '  --retry-blocked            Reset blocked PRs back to pending on resume',
+      '',
+      'Options:',
+      `  --concurrency <n>          Max parallel PRs (default: ${DEFAULT_CONCURRENCY})`,
+      `  --max-review-rounds <n>    Max review-fix rounds per PR (default: ${DEFAULT_MAX_REVIEW_ROUNDS})`,
+      `  --poll-interval-sec <n>    GitHub review poll interval in seconds (default: ${DEFAULT_POLL_INTERVAL_SEC})`,
+      `  --max-steps <n>            OpenCode agents.build.steps cap (default: ${DEFAULT_MAX_STEPS})`,
+      `  --timeout-sec <n>          Per-worker timeout in seconds (default: ${DEFAULT_TIMEOUT_SEC})`,
+      '  --repo <path>              Target git repository (default: current directory)',
+      '  --model <provider/model>   Default model when DAG node omits model',
+      '  --effort <level>           Default effort when DAG node omits effort',
+      `  --workflow <file>          Review workflow filename (default: ${DEFAULT_WORKFLOW})`,
+      '  --state-root <path>        Override ~/.local/state/pr-orchestrator',
+      '  --worktree-root <path>     Override ~/worktrees',
+      '  -h, --help                 Show this help message',
+      '',
+    ].join('\n'),
+  );
+}
+
+export function parseCliArgs(argv) {
+  const { values, positionals } = nodeParseArgs({
+    args: argv,
+    allowPositionals: false,
+    options: {
+      slug: { type: 'string' },
+      plan: { type: 'string' },
+      dag: { type: 'string' },
+      repo: { type: 'string' },
+      concurrency: { type: 'string', default: String(DEFAULT_CONCURRENCY) },
+      'max-review-rounds': { type: 'string', default: String(DEFAULT_MAX_REVIEW_ROUNDS) },
+      'poll-interval-sec': { type: 'string', default: String(DEFAULT_POLL_INTERVAL_SEC) },
+      'max-steps': { type: 'string', default: String(DEFAULT_MAX_STEPS) },
+      'timeout-sec': { type: 'string', default: String(DEFAULT_TIMEOUT_SEC) },
+      model: { type: 'string' },
+      effort: { type: 'string' },
+      workflow: { type: 'string', default: DEFAULT_WORKFLOW },
+      'state-root': { type: 'string' },
+      'worktree-root': { type: 'string' },
+      'dry-run': { type: 'boolean', default: false },
+      status: { type: 'boolean', default: false },
+      'retry-blocked': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (positionals.length > 0) {
+    throw new Error(`Unexpected positional arguments: ${positionals.join(', ')}`);
+  }
+
+  const opts = {
+    help: values.help,
+    slug: values.slug || '',
+    plan: values.plan ? path.resolve(values.plan) : '',
+    dag: values.dag ? path.resolve(values.dag) : '',
+    repo: values.repo ? path.resolve(values.repo) : process.cwd(),
+    concurrency: parsePositiveInt(values.concurrency, '--concurrency'),
+    maxReviewRounds: parsePositiveInt(values['max-review-rounds'], '--max-review-rounds'),
+    pollIntervalSec: parsePositiveInt(values['poll-interval-sec'], '--poll-interval-sec'),
+    maxSteps: parsePositiveInt(values['max-steps'], '--max-steps'),
+    timeoutSec: parsePositiveInt(values['timeout-sec'], '--timeout-sec'),
+    model: values.model || '',
+    effort: values.effort || '',
+    workflow: values.workflow || DEFAULT_WORKFLOW,
+    stateRoot: values['state-root'] ? path.resolve(values['state-root']) : defaultStateRoot(),
+    worktreeRoot: values['worktree-root'] ? path.resolve(values['worktree-root']) : defaultWorktreeRoot(),
+    dryRun: values['dry-run'],
+    status: values.status,
+    retryBlocked: values['retry-blocked'],
+  };
+
+  if (opts.help) {
+    return opts;
+  }
+
+  if (!opts.slug) {
+    throw new Error('Missing required flag: --slug <name>');
+  }
+  if (!SAFE_ID_RE.test(opts.slug) || opts.slug.includes('..')) {
+    throw new Error(`Invalid --slug "${opts.slug}": must match ${SAFE_ID_RE} without ".."`);
+  }
+
+  if (!opts.status) {
+    if (!opts.plan) {
+      throw new Error('Missing required flag: --plan <path>');
+    }
+    if (!opts.dag) {
+      throw new Error('Missing required flag: --dag <path>');
+    }
+  }
+
+  return opts;
+}
+
+// ---------------------------------------------------------------------------
+// DAG Validation & Wave Scheduling
+// ---------------------------------------------------------------------------
+
+export function validateDag(rawDag) {
+  if (!Array.isArray(rawDag) || rawDag.length === 0) {
+    throw new Error('DAG must be a non-empty JSON array of PR definitions');
+  }
+
+  const seenIds = new Set();
+  const seenBranches = new Set();
+  const normalized = [];
+
+  for (let i = 0; i < rawDag.length; i += 1) {
+    const entry = rawDag[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`DAG entry at index ${i} must be an object`);
+    }
+    const { id, branch, dependsOn, base, model, effort } = entry;
+
+    if (typeof id !== 'string' || !SAFE_ID_RE.test(id) || id.includes('..')) {
+      throw new Error(`DAG entry at index ${i} has invalid id "${id}"`);
+    }
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate PR id in DAG: "${id}"`);
+    }
+    seenIds.add(id);
+
+    if (
+      typeof branch !== 'string' ||
+      !branch.trim() ||
+      /\s/.test(branch) ||
+      branch.includes('..') ||
+      branch.startsWith('-') ||
+      branch.startsWith('/') ||
+      branch.endsWith('/')
+    ) {
+      throw new Error(`PR "${id}" has invalid branch name "${branch}"`);
+    }
+    if (seenBranches.has(branch)) {
+      throw new Error(`Duplicate branch name in DAG: "${branch}" (PR "${id}")`);
+    }
+    seenBranches.add(branch);
+
+    if (!Array.isArray(dependsOn)) {
+      throw new Error(`PR "${id}" must define dependsOn as an array of PR IDs`);
+    }
+    for (const dep of dependsOn) {
+      if (typeof dep !== 'string' || !dep) {
+        throw new Error(`PR "${id}" has invalid dependsOn entry: ${JSON.stringify(dep)}`);
+      }
+      if (dep === id) {
+        throw new Error(`PR "${id}" cannot depend on itself`);
+      }
+    }
+
+    if (base !== undefined && (typeof base !== 'string' || !base.trim() || /\s/.test(base))) {
+      throw new Error(`PR "${id}" has invalid base branch "${base}"`);
+    }
+    if (model !== undefined && typeof model !== 'string') {
+      throw new Error(`PR "${id}" has invalid model: must be a string`);
+    }
+    if (effort !== undefined && typeof effort !== 'string') {
+      throw new Error(`PR "${id}" has invalid effort: must be a string`);
+    }
+
+    normalized.push({
+      id,
+      branch,
+      dependsOn: [...new Set(dependsOn)],
+      base: base ? base.trim() : undefined,
+      model: model ? model.trim() : undefined,
+      effort: effort ? effort.trim() : undefined,
+    });
+  }
+
+  for (const pr of normalized) {
+    for (const dep of pr.dependsOn) {
+      if (!seenIds.has(dep)) {
+        throw new Error(`PR "${pr.id}" depends on unknown PR id "${dep}"`);
+      }
+    }
+  }
+
+  // Verify acyclicity via Kahn's algorithm
+  computeExecutionWaves(normalized);
+
+  return normalized;
+}
+
+export function computeExecutionWaves(dag) {
+  const byId = new Map(dag.map((pr) => [pr.id, pr]));
+  const inDegree = new Map();
+  const dependents = new Map();
+
+  for (const pr of dag) {
+    inDegree.set(pr.id, pr.dependsOn.length);
+    dependents.set(pr.id, []);
+  }
+  for (const pr of dag) {
+    for (const dep of pr.dependsOn) {
+      dependents.get(dep).push(pr.id);
+    }
+  }
+
+  const waves = [];
+  let remaining = dag.length;
+  let ready = dag.filter((pr) => inDegree.get(pr.id) === 0).map((pr) => pr.id);
+
+  while (ready.length > 0) {
+    waves.push(ready.map((id) => byId.get(id)));
+    remaining -= ready.length;
+    const nextReady = [];
+    for (const id of ready) {
+      for (const childId of dependents.get(id)) {
+        const nextDeg = inDegree.get(childId) - 1;
+        inDegree.set(childId, nextDeg);
+        if (nextDeg === 0) {
+          nextReady.push(childId);
+        }
+      }
+    }
+    ready = nextReady;
+  }
+
+  if (remaining > 0) {
+    const cycleNodes = dag.filter((pr) => inDegree.get(pr.id) > 0).map((pr) => pr.id);
+    throw new Error(`DAG contains a dependency cycle involving: ${cycleNodes.join(', ')}`);
+  }
+
+  return waves;
+}
+
+export function getReadyPrs(dag, prsState) {
+  return dag.filter((pr) => {
+    const st = prsState[pr.id];
+    if (!st || st.status !== 'pending') {
+      return false;
+    }
+    return pr.dependsOn.every((depId) => prsState[depId]?.status === 'done');
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Plan Section Extraction (Directory or Single Markdown File)
+// ---------------------------------------------------------------------------
+
+function matchPrHeading(headingText, prIdSet) {
+  const trimmed = headingText.trim();
+  for (const id of prIdSet) {
+    const stripped = trimmed.replace(/^`([^`]+)`/, '$1');
+    if (stripped === id) {
+      return id;
+    }
+    if (stripped.startsWith(id)) {
+      const nextChar = stripped[id.length];
+      if (/[\s:–—\-(\[]/.test(nextChar)) {
+        return id;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractPlanSectionsFromMarkdown(markdown, prIds) {
+  const prIdSet = new Set(prIds);
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  const sections = [];
+  let current = { type: 'overview', id: null, heading: null, lines: [] };
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      current.lines.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const h2Match = line.match(/^##\s+(.+?)\s*$/);
+      if (h2Match) {
+        const matchedId = matchPrHeading(h2Match[1], prIdSet);
+        if (matchedId) {
+          sections.push(current);
+          current = { type: 'pr', id: matchedId, heading: line, lines: [line] };
+          continue;
+        }
+        // A non-PR ## heading after a PR section ends that PR section.
+        if (current.type === 'pr') {
+          sections.push(current);
+          current = { type: 'other', id: null, heading: line, lines: [line] };
+          continue;
+        }
+      }
+    }
+
+    current.lines.push(line);
+  }
+  sections.push(current);
+
+  const overviewParts = [];
+  const prSections = new Map();
+
+  for (const sec of sections) {
+    if (sec.type === 'overview') {
+      const text = sec.lines.join('\n').trim();
+      if (text) {
+        overviewParts.push(text);
+      }
+    } else if (sec.type === 'pr') {
+      if (prSections.has(sec.id)) {
+        throw new Error(`Duplicate plan section for PR "${sec.id}"`);
+      }
+      prSections.set(sec.id, sec.lines.join('\n').trim());
+    }
+  }
+
+  const missing = prIds.filter((id) => !prSections.has(id));
+  if (missing.length > 0) {
+    throw new Error(`Plan markdown is missing ## <pr-id> sections for: ${missing.join(', ')}`);
+  }
+
+  const overview = overviewParts.join('\n\n');
+  const slices = new Map();
+  for (const id of prIds) {
+    const section = prSections.get(id);
+    const combined = overview ? `${overview}\n\n---\n\n${section}` : section;
+    slices.set(id, { overview, section, combined });
+  }
+  return { overview, slices };
+}
+
+export async function loadPlanSlices(planPath, prIds) {
+  let stat;
+  try {
+    stat = await fsp.stat(planPath);
+  } catch (err) {
+    throw new Error(`Plan path not found: ${planPath} (${err.message})`);
+  }
+
+  if (stat.isDirectory()) {
+    const overviewPath = path.join(planPath, 'overview.md');
+    let overview = '';
+    try {
+      overview = (await fsp.readFile(overviewPath, 'utf8')).trim();
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw err;
+      }
+    }
+
+    const slices = new Map();
+    const missing = [];
+    for (const id of prIds) {
+      const prFile = path.join(planPath, `${id}.md`);
+      try {
+        const section = (await fsp.readFile(prFile, 'utf8')).trim();
+        const combined = overview ? `${overview}\n\n---\n\n${section}` : section;
+        slices.set(id, { overview, section, combined });
+      } catch (err) {
+        if (err.code === 'ENOENT') {
+          missing.push(`${id}.md`);
+        } else {
+          throw err;
+        }
+      }
+    }
+    if (missing.length > 0) {
+      throw new Error(`Plan directory "${planPath}" is missing files: ${missing.join(', ')}`);
+    }
+    return { overview, slices };
+  }
+
+  const content = await fsp.readFile(planPath, 'utf8');
+  return extractPlanSectionsFromMarkdown(content, prIds);
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency Primitives: AsyncMutex, Atomic StateStore, PID Lockfile
+// ---------------------------------------------------------------------------
+
+export class AsyncMutex {
+  constructor() {
+    this._tail = Promise.resolve();
+  }
+
+  withLock(fn) {
+    const run = this._tail.then(() => fn());
+    // Keep the chain alive even if `fn` rejects so subsequent callers still run.
+    this._tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+}
+
+export class StateStore {
+  constructor(statePath, initialState = null) {
+    this.statePath = statePath;
+    this._state = initialState ? structuredClone(initialState) : null;
+    this._queue = Promise.resolve();
+    this._seq = 0;
+  }
+
+  getSnapshot() {
+    return structuredClone(this._state);
+  }
+
+  async load() {
+    const raw = await fsp.readFile(this.statePath, 'utf8');
+    this._state = JSON.parse(raw);
+    return this.getSnapshot();
+  }
+
+  async saveInitial(state) {
+    return this.update(() => structuredClone(state));
+  }
+
+  update(mutator) {
+    const op = this._queue.then(async () => {
+      const draft = this._state ? structuredClone(this._state) : {};
+      const returned = await mutator(draft);
+      const nextState = returned !== undefined ? returned : draft;
+      nextState.updatedAt = new Date().toISOString();
+      await this._writeAtomic(nextState);
+      this._state = nextState;
+      return structuredClone(this._state);
+    });
+    this._queue = op.then(
+      () => undefined,
+      () => undefined,
+    );
+    return op;
+  }
+
+  async flush() {
+    await this._queue;
+  }
+
+  async _writeAtomic(stateObj) {
+    await fsp.mkdir(path.dirname(this.statePath), { recursive: true });
+    this._seq += 1;
+    const tmpPath = `${this.statePath}.${process.pid}.${this._seq}.tmp`;
+    const payload = `${JSON.stringify(stateObj, null, 2)}\n`;
+    try {
+      await fsp.writeFile(tmpPath, payload, 'utf8');
+      await fsp.rename(tmpPath, this.statePath);
+    } catch (err) {
+      await fsp.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+  }
+}
+
+export function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err.code === 'EPERM') {
+      return true;
+    }
+    return false;
+  }
+}
+
+export async function acquirePidLock(lockPath, { pid = process.pid, checkAlive = isProcessAlive } = {}) {
+  await fsp.mkdir(path.dirname(lockPath), { recursive: true });
+  const payload = `${JSON.stringify({ pid, hostname: os.hostname(), startedAt: new Date().toISOString() }, null, 2)}\n`;
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      const handle = await fsp.open(lockPath, 'wx');
+      try {
+        await handle.writeFile(payload, 'utf8');
+      } finally {
+        await handle.close();
+      }
+      return { lockPath, pid };
+    } catch (err) {
+      if (err.code !== 'EEXIST') {
+        throw err;
+      }
+
+      let existingRaw = '';
+      try {
+        existingRaw = await fsp.readFile(lockPath, 'utf8');
+      } catch (readErr) {
+        if (readErr.code === 'ENOENT') {
+          continue;
+        }
+        throw readErr;
+      }
+
+      let existingPid = null;
+      try {
+        const parsed = JSON.parse(existingRaw);
+        existingPid = parsed?.pid;
+      } catch {
+        const num = Number.parseInt(existingRaw.trim(), 10);
+        if (Number.isInteger(num) && num > 0) {
+          existingPid = num;
+        }
+      }
+
+      if (existingPid && checkAlive(existingPid)) {
+        throw new Error(
+          `Another orchestrator process (PID ${existingPid}) is already running for this slug (lock: ${lockPath})`,
+        );
+      }
+
+      // Stale or corrupt lockfile: remove and retry atomic creation.
+      await fsp.unlink(lockPath).catch((unlinkErr) => {
+        if (unlinkErr.code !== 'ENOENT') {
+          throw unlinkErr;
+        }
+      });
+    }
+  }
+
+  throw new Error(`Failed to acquire lockfile after retries: ${lockPath}`);
+}
+
+export async function releasePidLock(lockPath, pid = process.pid) {
+  try {
+    const raw = await fsp.readFile(lockPath, 'utf8');
+    let ownerPid = null;
+    try {
+      ownerPid = JSON.parse(raw)?.pid;
+    } catch {
+      ownerPid = Number.parseInt(raw.trim(), 10);
+    }
+    if (ownerPid === pid) {
+      await fsp.unlink(lockPath);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      throw err;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// State Initialization & Crash Resume
+// ---------------------------------------------------------------------------
+
+export function createInitialPrState(pr) {
+  return {
+    id: pr.id,
+    branch: pr.branch,
+    dependsOn: [...pr.dependsOn],
+    base: pr.base || null,
+    status: 'pending',
+    prNumber: null,
+    headSha: null,
+    worktreePath: null,
+    reviewRounds: 0,
+    triggeredReviewSha: null,
+    lastError: null,
+    startedAt: null,
+    updatedAt: null,
+    finishedAt: null,
+  };
+}
+
+export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBlocked = false } = {}) {
+  const now = new Date().toISOString();
+  const baseState = existingState
+    ? structuredClone(existingState)
+    : {
+        version: 1,
+        slug,
+        repo,
+        createdAt: now,
+        updatedAt: now,
+        prs: {},
+      };
+
+  if (!baseState.prs || typeof baseState.prs !== 'object') {
+    baseState.prs = {};
+  }
+
+  for (const pr of dag) {
+    const existing = baseState.prs[pr.id];
+    if (!existing) {
+      baseState.prs[pr.id] = createInitialPrState(pr);
+      continue;
+    }
+
+    existing.branch = pr.branch;
+    existing.dependsOn = [...pr.dependsOn];
+    existing.base = pr.base || null;
+
+    if (existing.status === 'running') {
+      existing.status = 'pending';
+      existing.lastError = 'Resumed after interrupted implementation run';
+      existing.updatedAt = now;
+    } else if (existing.status === 'fixing') {
+      if (existing.prNumber && existing.headSha) {
+        existing.status = 'reviewing';
+        existing.lastError = 'Resumed after interrupted fix run; re-checking PR review state';
+      } else {
+        existing.status = 'pending';
+        existing.lastError = 'Resumed after interrupted fix run';
+      }
+      existing.updatedAt = now;
+    } else if (existing.status === 'blocked' && retryBlocked) {
+      existing.status = 'pending';
+      existing.reviewRounds = 0;
+      existing.lastError = null;
+      existing.finishedAt = null;
+      existing.updatedAt = now;
+    }
+  }
+
+  return baseState;
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode v2 Headless Config & Invocation
+// ---------------------------------------------------------------------------
+
+function splitProviderModel(modelStr) {
+  if (!modelStr || typeof modelStr !== 'string') {
+    return null;
+  }
+  const clean = modelStr.split('#')[0].trim();
+  const slashIdx = clean.indexOf('/');
+  if (slashIdx <= 0 || slashIdx === clean.length - 1) {
+    return null;
+  }
+  return {
+    providerId: clean.slice(0, slashIdx),
+    modelId: clean.slice(slashIdx + 1),
+  };
+}
+
+function setProviderModelOptions(config, providerId, modelId, optionsObj) {
+  if (!config.providers) {
+    config.providers = {};
+  }
+  if (!config.providers[providerId]) {
+    config.providers[providerId] = { models: {} };
+  }
+  if (!config.providers[providerId].models) {
+    config.providers[providerId].models = {};
+  }
+  if (!config.providers[providerId].models[modelId]) {
+    config.providers[providerId].models[modelId] = {};
+  }
+  config.providers[providerId].models[modelId].options = {
+    ...(config.providers[providerId].models[modelId].options || {}),
+    ...optionsObj,
+  };
+}
+
+export function buildOpenCodeConfig({ maxSteps = DEFAULT_MAX_STEPS, model = '', modelOptionsEnv = '' } = {}) {
+  const config = {
+    websearch: {
+      provider: 'exa',
+    },
+    permissions: [
+      { action: 'question', resource: '*', effect: 'deny' },
+      { action: 'external_directory', resource: '*', effect: 'allow' },
+      { action: 'read', resource: '.env', effect: 'deny' },
+      { action: 'read', resource: '.env.*', effect: 'deny' },
+      { action: 'read', resource: '*.env', effect: 'deny' },
+      { action: 'read', resource: '*.env.*', effect: 'deny' },
+      { action: 'read', resource: '**/.env', effect: 'deny' },
+      { action: 'read', resource: '**/.env.*', effect: 'deny' },
+      { action: 'read', resource: '**/*.env', effect: 'deny' },
+      { action: 'read', resource: '**/*.env.*', effect: 'deny' },
+      { action: 'read', resource: '.env.example', effect: 'allow' },
+      { action: 'read', resource: '*.env.example', effect: 'allow' },
+      { action: 'read', resource: '**/.env.example', effect: 'allow' },
+      { action: 'read', resource: '**/*.env.example', effect: 'allow' },
+    ],
+    agents: {
+      build: {
+        steps: maxSteps,
+        permissions: [{ action: 'question', resource: '*', effect: 'deny' }],
+      },
+    },
+  };
+
+  if (modelOptionsEnv && String(modelOptionsEnv).trim()) {
+    let parsed;
+    try {
+      parsed =
+        typeof modelOptionsEnv === 'string' ? JSON.parse(modelOptionsEnv) : modelOptionsEnv;
+    } catch (err) {
+      throw new Error(`Invalid ORCHESTRATOR_MODEL_OPTIONS JSON: ${err.message}`);
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('ORCHESTRATOR_MODEL_OPTIONS must be a JSON object');
+    }
+
+    if (parsed.providers && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers)) {
+      config.providers = structuredClone(parsed.providers);
+    } else {
+      const keys = Object.keys(parsed);
+      const hasSlashKeys = keys.some((k) => k.includes('/'));
+      if (hasSlashKeys) {
+        for (const [key, value] of Object.entries(parsed)) {
+          const split = splitProviderModel(key);
+          if (split && value && typeof value === 'object' && !Array.isArray(value)) {
+            setProviderModelOptions(config, split.providerId, split.modelId, value);
+          }
+        }
+      } else {
+        const split = splitProviderModel(model);
+        if (split) {
+          setProviderModelOptions(config, split.providerId, split.modelId, parsed);
+        }
+      }
+    }
+  }
+
+  return config;
+}
+
+export function buildOpenCodeArgs({ slug, prId, model = '', effort = '', prompt }) {
+  const args = [
+    'run',
+    '--standalone',
+    '--print-logs',
+    '--archived',
+    '--title',
+    `${slug} ${prId}`,
+  ];
+  if (model) {
+    const modelArg = effort ? `${model}#${effort}` : model;
+    args.push('--model', modelArg);
+  }
+  args.push(prompt);
+  return args;
+}
+
+// ---------------------------------------------------------------------------
+// Prompt Builders (Minimal Context)
+// ---------------------------------------------------------------------------
+
+export function buildImplementPrompt({
+  pr,
+  planSlice,
+  depNotePaths = [],
+  ownNotePath,
+  baseBranch,
+}) {
+  const lines = [
+    `You are implementing PR "${pr.id}" on branch "${pr.branch}" (target base branch: "${baseBranch}").`,
+    '',
+    '## Plan',
+    planSlice.combined,
+    '',
+    '## Context Boundaries',
+  ];
+
+  if (depNotePaths.length > 0) {
+    lines.push('Direct upstream dependency handoff notes (READ-ONLY — do not edit these files):');
+    for (const notePath of depNotePaths) {
+      lines.push(`- ${notePath}`);
+    }
+  } else {
+    lines.push('This PR has no upstream dependencies.');
+  }
+
+  lines.push(
+    '',
+    '## Required Deliverables',
+    '1. Implement the changes described in the plan above inside this git worktree.',
+    '2. Run the relevant build/lint/test commands and fix any failures before committing.',
+    `3. Commit all changes cleanly on branch "${pr.branch}" and push to origin (\`git push -u origin ${pr.branch}\`).`,
+    `4. Open or update the GitHub pull request targeting "${baseBranch}" using \`gh pr create\` (or \`gh pr edit\` if a PR already exists for this branch).`,
+    `5. Write a concise (<15 lines) contract/handoff summary for downstream PRs to: ${ownNotePath}`,
+    '   - Include only exported interfaces, file paths, schema/API contracts, or follow-up caveats downstream PRs need.',
+    '   - Do NOT create or modify any files outside this worktree except that single handoff note.',
+  );
+
+  return lines.join('\n');
+}
+
+export function buildFixPrompt({ pr, prNumber, reviewBody, prDiff, ownNotePath, round, maxRounds }) {
+  let diffSection = prDiff || '(empty diff)';
+  if (diffSection.length > MAX_DIFF_CHARS) {
+    diffSection = `${diffSection.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated at ${MAX_DIFF_CHARS} chars; run \`gh pr diff ${prNumber}\` locally for the full diff]`;
+  }
+
+  return [
+    `You are addressing blocking PR review feedback for PR #${prNumber} ("${pr.id}", branch "${pr.branch}", fix round ${round}/${maxRounds}).`,
+    '',
+    '## Blocking Review Feedback',
+    reviewBody.trim() || '(no review body text)',
+    '',
+    '## Current PR Diff',
+    '```diff',
+    diffSection,
+    '```',
+    '',
+    '## Instructions',
+    '1. Address every blocking issue raised in the review feedback above.',
+    '2. Run the relevant tests/checks and ensure everything passes.',
+    `3. Commit your fixes cleanly on branch "${pr.branch}" and push to origin.`,
+    `4. If public interfaces or contracts changed, update your brief (<15 lines) handoff note at: ${ownNotePath}`,
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Review Verdict & Debounce State Machine (Zero-Token Polling)
+// ---------------------------------------------------------------------------
+
+export function evaluateReviewState({
+  headSha,
+  reviews = [],
+  workflowRuns = [],
+  workflowEnabled = true,
+  triggeredReviewSha = null,
+  nowMs = Date.now(),
+  sincePushMs = Infinity,
+  debounceGraceMs = DEFAULT_DEBOUNCE_GRACE_MS,
+}) {
+  if (!headSha) {
+    return { action: 'wait', reason: 'missing headSha' };
+  }
+
+  // Filter reviews for current headSha, ignoring pending/dismissed reviews.
+  const shaReviews = reviews
+    .filter((r) => {
+      const commitId = r.commit_id || r.commit?.oid;
+      const state = String(r.state || '').toUpperCase();
+      return commitId === headSha && state !== 'PENDING' && state !== 'DISMISSED';
+    })
+    .sort((a, b) => {
+      const ta = Date.parse(a.submitted_at || a.submittedAt || 0) || 0;
+      const tb = Date.parse(b.submitted_at || b.submittedAt || 0) || 0;
+      return ta - tb;
+    });
+
+  // Latest review per reviewer on this headSha wins.
+  const latestByReviewer = new Map();
+  for (const r of shaReviews) {
+    const reviewer = r.user?.login || r.author?.login || 'unknown';
+    latestByReviewer.set(reviewer, r);
+  }
+  const latestReviews = [...latestByReviewer.values()];
+
+  const activeStatuses = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+  const shaRuns = workflowEnabled
+    ? workflowRuns.filter((run) => (run.head_sha || run.headSha) === headSha)
+    : [];
+  const activeRun = shaRuns.find((run) => activeStatuses.has(String(run.status || '').toLowerCase()));
+
+  if (activeRun) {
+    return {
+      action: 'wait',
+      reason: `review workflow ${activeRun.status} (run ${activeRun.databaseId || activeRun.id || '?'})`,
+    };
+  }
+
+  // Check submitted reviews for this headSha.
+  if (latestReviews.length > 0) {
+    const blockingReviews = latestReviews.filter(
+      (r) => String(r.state || '').toUpperCase() === 'CHANGES_REQUESTED',
+    );
+    if (blockingReviews.length > 0) {
+      return {
+        action: 'request_changes',
+        reason: `${blockingReviews.length} blocking review(s) on ${headSha.slice(0, 7)}`,
+        blockingReviews,
+      };
+    }
+
+    const hasApprove = latestReviews.some(
+      (r) => String(r.state || '').toUpperCase() === 'APPROVED',
+    );
+    return {
+      action: 'done',
+      verdict: hasApprove ? 'APPROVE' : 'COMMENT',
+      reason: `review verdict ${hasApprove ? 'APPROVE' : 'COMMENT'} on ${headSha.slice(0, 7)}`,
+    };
+  }
+
+  if (!workflowEnabled) {
+    return { action: 'wait', reason: `waiting for PR review on ${headSha.slice(0, 7)}` };
+  }
+
+  // No submitted reviews yet and no active workflow run.
+  const completedRuns = shaRuns.filter((run) => String(run.status || '').toLowerCase() === 'completed');
+  const hasSkippedRun = completedRuns.some(
+    (run) => String(run.conclusion || '').toLowerCase() === 'skipped',
+  );
+  const failedRun = completedRuns.find((run) =>
+    ['failure', 'timed_out', 'cancelled', 'action_required'].includes(
+      String(run.conclusion || '').toLowerCase(),
+    ),
+  );
+  const succeededRun = completedRuns.find(
+    (run) => String(run.conclusion || '').toLowerCase() === 'success',
+  );
+
+  if (succeededRun) {
+    // Workflow succeeded without submitting a REQUEST_CHANGES review.
+    const completedAt = Date.parse(succeededRun.updatedAt || succeededRun.updated_at || 0) || 0;
+    if (!completedAt || nowMs - completedAt >= debounceGraceMs) {
+      return {
+        action: 'done',
+        verdict: 'COMMENT',
+        reason: `review workflow succeeded with no blocking reviews on ${headSha.slice(0, 7)}`,
+      };
+    }
+    return { action: 'wait', reason: 'review workflow just finished; waiting for review record' };
+  }
+
+  if (hasSkippedRun) {
+    if (triggeredReviewSha !== headSha) {
+      return {
+        action: 'trigger_workflow',
+        reason: `review run for ${headSha.slice(0, 7)} was skipped (debounce); triggering manual dispatch`,
+      };
+    }
+    return { action: 'wait', reason: 'waiting for manually dispatched review run to start' };
+  }
+
+  if (failedRun) {
+    return {
+      action: 'blocked',
+      reason: `review workflow ended with conclusion "${failedRun.conclusion}" for ${headSha.slice(0, 7)}`,
+    };
+  }
+
+  // No workflow runs at all for headSha: either GitHub hasn't registered the push yet,
+  // or synchronize debounce prevented a run from starting.
+  if (shaRuns.length === 0 && sincePushMs >= debounceGraceMs && triggeredReviewSha !== headSha) {
+    return {
+      action: 'trigger_workflow',
+      reason: `no review workflow run started for ${headSha.slice(0, 7)}; triggering manual dispatch`,
+    };
+  }
+
+  return { action: 'wait', reason: `waiting for review workflow on ${headSha.slice(0, 7)}` };
+}
+
+// ---------------------------------------------------------------------------
+// Shell / Git / GitHub / OpenCode Runners
+// ---------------------------------------------------------------------------
+
+async function runCmd(cmd, args, { cwd, env } = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      cwd,
+      env: env || process.env,
+      maxBuffer: 20 * 1024 * 1024,
+    });
+    return { code: 0, stdout, stderr };
+  } catch (err) {
+    return {
+      code: typeof err.code === 'number' ? err.code : 1,
+      stdout: err.stdout || '',
+      stderr: err.stderr || err.message || '',
+    };
+  }
+}
+
+async function ensureCommandAvailable(cmd) {
+  const res = await runCmd(process.platform === 'win32' ? 'where' : 'which', [cmd]);
+  if (res.code !== 0) {
+    throw new Error(`Required command not found on PATH: ${cmd}`);
+  }
+}
+
+async function resolveRepoInfo(repoPath) {
+  const res = await runCmd('git', ['-C', repoPath, 'rev-parse', '--show-toplevel']);
+  if (res.code === 0 && res.stdout.trim()) {
+    const root = res.stdout.trim();
+    return { root, name: sanitizeName(path.basename(root)), isGitRepo: true };
+  }
+  const abs = path.resolve(repoPath);
+  return { root: abs, name: sanitizeName(path.basename(abs)), isGitRepo: false };
+}
+
+export function resolveReviewWorkflow(repoRoot, workflowFlag) {
+  const wf = String(workflowFlag || '').trim();
+  if (!wf || wf.toLowerCase() === 'none') {
+    return { enabled: false, workflow: null, reason: 'disabled via --workflow none' };
+  }
+  const candidate = path.join(repoRoot, '.github', 'workflows', wf);
+  if (fs.existsSync(candidate)) {
+    return { enabled: true, workflow: wf, reason: `found .github/workflows/${wf}` };
+  }
+  return {
+    enabled: false,
+    workflow: null,
+    reason: `workflow ".github/workflows/${wf}" not present in target repo; polling PR reviews only`,
+  };
+}
+
+async function getDefaultMainBranch(repoRoot) {
+  const res = await runCmd('git', ['-C', repoRoot, 'symbolic-ref', 'refs/remotes/origin/HEAD']);
+  if (res.code === 0 && res.stdout.trim()) {
+    return res.stdout.trim().replace(/^refs\/remotes\/origin\//, '');
+  }
+  for (const candidate of ['main', 'master']) {
+    const check = await runCmd('git', [
+      '-C',
+      repoRoot,
+      'show-ref',
+      '--verify',
+      '--quiet',
+      `refs/remotes/origin/${candidate}`,
+    ]);
+    if (check.code === 0) {
+      return candidate;
+    }
+  }
+  return 'main';
+}
+
+async function hasWorktreeConflicts(worktreePath) {
+  const status = await runCmd('git', ['-C', worktreePath, 'status', '--porcelain']);
+  if (status.code !== 0) {
+    return false;
+  }
+  const lines = status.stdout.split('\n');
+  for (const line of lines) {
+    if (/^(DD|AU|UD|UA|DU|AA|UU)\s/.test(line)) {
+      return true;
+    }
+  }
+  const mergeHead = await runCmd('git', ['-C', worktreePath, 'rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+  if (mergeHead.code === 0) {
+    return true;
+  }
+  return false;
+}
+
+async function isBranchMergedIntoMain(repoRoot, branch, mainBranch) {
+  const remoteRef = `origin/${branch}`;
+  const mainRef = `origin/${mainBranch}`;
+  const exists = await runCmd('git', ['-C', repoRoot, 'rev-parse', '--verify', '--quiet', remoteRef]);
+  if (exists.code !== 0) {
+    // Remote branch does not exist; check if a merged PR exists for this branch.
+    const prRes = await runCmd(
+      'gh',
+      ['pr', 'list', '--head', branch, '--state', 'merged', '--json', 'number', '--limit', '1'],
+      { cwd: repoRoot },
+    );
+    if (prRes.code === 0) {
+      try {
+        const list = JSON.parse(prRes.stdout || '[]');
+        if (Array.isArray(list) && list.length > 0) {
+          return true;
+        }
+      } catch {
+        // fall through
+      }
+    }
+    return false;
+  }
+
+  const anc = await runCmd('git', ['-C', repoRoot, 'merge-base', '--is-ancestor', remoteRef, mainRef]);
+  return anc.code === 0;
+}
+
+async function prepareWorktree({
+  repoRoot,
+  repoName,
+  slug,
+  pr,
+  dagById,
+  worktreeRoot,
+  gitMutex,
+}) {
+  return gitMutex.withLock(async () => {
+    const fetchRes = await runCmd('git', ['-C', repoRoot, 'fetch', 'origin', '--prune']);
+    if (fetchRes.code !== 0) {
+      throw new BlockedError(`git fetch origin failed: ${fetchRes.stderr.trim()}`);
+    }
+
+    const mainBranch = pr.base || (await getDefaultMainBranch(repoRoot));
+    let baseBranch = mainBranch;
+    let baseRef = `origin/${mainBranch}`;
+
+    if (pr.dependsOn.length === 1) {
+      const dep = dagById.get(pr.dependsOn[0]);
+      const merged = await isBranchMergedIntoMain(repoRoot, dep.branch, mainBranch);
+      if (merged) {
+        baseBranch = mainBranch;
+        baseRef = `origin/${mainBranch}`;
+      } else {
+        const depRemote = `origin/${dep.branch}`;
+        const depExists = await runCmd('git', [
+          '-C',
+          repoRoot,
+          'rev-parse',
+          '--verify',
+          '--quiet',
+          depRemote,
+        ]);
+        if (depExists.code !== 0) {
+          throw new BlockedError(
+            `Upstream dependency "${dep.id}" branch "${dep.branch}" not found on origin and not merged into ${mainBranch}`,
+          );
+        }
+        baseBranch = dep.branch;
+        baseRef = depRemote;
+      }
+    } else if (pr.dependsOn.length > 1) {
+      const unmerged = [];
+      for (const depId of pr.dependsOn) {
+        const dep = dagById.get(depId);
+        const merged = await isBranchMergedIntoMain(repoRoot, dep.branch, mainBranch);
+        if (!merged) {
+          unmerged.push(`${dep.id} (${dep.branch})`);
+        }
+      }
+      if (unmerged.length > 0) {
+        throw new BlockedError(
+          `Multiple dependencies must be merged into origin/${mainBranch} before starting "${pr.id}"; unmerged: ${unmerged.join(', ')}`,
+        );
+      }
+      baseBranch = mainBranch;
+      baseRef = `origin/${mainBranch}`;
+    }
+
+    const worktreePath = path.join(worktreeRoot, `${repoName}-${slug}-${pr.id}`);
+    await fsp.mkdir(worktreeRoot, { recursive: true });
+
+    if (fs.existsSync(worktreePath)) {
+      const checkWt = await runCmd('git', ['-C', worktreePath, 'rev-parse', '--is-inside-work-tree']);
+      if (checkWt.code === 0) {
+        if (await hasWorktreeConflicts(worktreePath)) {
+          throw new BlockedError(`Existing worktree has unresolved git conflicts: ${worktreePath}`);
+        }
+        return { worktreePath, baseBranch, baseRef };
+      }
+      throw new BlockedError(`Worktree path exists but is not a git worktree: ${worktreePath}`);
+    }
+
+    const localBranchExists =
+      (await runCmd('git', ['-C', repoRoot, 'show-ref', '--verify', '--quiet', `refs/heads/${pr.branch}`]))
+        .code === 0;
+    const remoteBranchExists =
+      (
+        await runCmd('git', [
+          '-C',
+          repoRoot,
+          'show-ref',
+          '--verify',
+          '--quiet',
+          `refs/remotes/origin/${pr.branch}`,
+        ])
+      ).code === 0;
+
+    let addRes;
+    if (localBranchExists) {
+      addRes = await runCmd('git', ['-C', repoRoot, 'worktree', 'add', worktreePath, pr.branch]);
+    } else if (remoteBranchExists) {
+      addRes = await runCmd('git', [
+        '-C',
+        repoRoot,
+        'worktree',
+        'add',
+        '-b',
+        pr.branch,
+        worktreePath,
+        `origin/${pr.branch}`,
+      ]);
+    } else {
+      addRes = await runCmd('git', [
+        '-C',
+        repoRoot,
+        'worktree',
+        'add',
+        '-b',
+        pr.branch,
+        worktreePath,
+        baseRef,
+      ]);
+    }
+
+    if (addRes.code !== 0) {
+      throw new BlockedError(`git worktree add failed for "${pr.id}": ${addRes.stderr.trim()}`);
+    }
+
+    return { worktreePath, baseBranch, baseRef };
+  });
+}
+
+async function runOpenCodeWorker({
+  worktreePath,
+  logPath,
+  slug,
+  prId,
+  model,
+  effort,
+  maxSteps,
+  timeoutSec,
+  prompt,
+  modelOptionsEnv,
+  activeChildren,
+}) {
+  await fsp.mkdir(path.dirname(logPath), { recursive: true });
+  const config = buildOpenCodeConfig({ maxSteps, model, modelOptionsEnv });
+  const args = buildOpenCodeArgs({ slug, prId, model, effort, prompt });
+
+  const logHandle = await fsp.open(logPath, 'a');
+  const header = `\n===== [${formatTimestamp()}] opencode run (${slug} ${prId}) model=${model || 'default'}${effort ? `#${effort}` : ''} =====\n`;
+  await logHandle.write(header);
+
+  const opencodeBin = process.env.OPENCODE_BIN || 'opencode';
+
+  return new Promise((resolve) => {
+    const child = spawn(opencodeBin, args, {
+      cwd: worktreePath,
+      stdio: ['ignore', logHandle.fd, logHandle.fd],
+      env: {
+        ...process.env,
+        OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+      },
+    });
+
+    activeChildren.add(child);
+    let timedOut = false;
+    let killTimer = null;
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already exited
+        }
+      }, 5000);
+      killTimer.unref();
+    }, timeoutSec * 1000);
+    timeoutTimer.unref();
+
+    const finish = async (code, signal, error) => {
+      clearTimeout(timeoutTimer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+      }
+      activeChildren.delete(child);
+      await logHandle.close().catch(() => {});
+      resolve({
+        code: typeof code === 'number' ? code : 1,
+        signal: signal || null,
+        timedOut,
+        error: error ? error.message : null,
+      });
+    };
+
+    child.on('error', (err) => {
+      finish(1, null, err);
+    });
+    child.on('close', (code, signal) => {
+      finish(code, signal, null);
+    });
+  });
+}
+
+async function fetchPrInfo(repoRoot, branch) {
+  const res = await runCmd(
+    'gh',
+    ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url,headRefOid', '--limit', '1'],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh pr list failed: ${res.stderr.trim()}`);
+  }
+  const list = JSON.parse(res.stdout || '[]');
+  return Array.isArray(list) && list.length > 0 ? list[0] : null;
+}
+
+async function fetchPrReviews(repoRoot, prNumber) {
+  const res = await runCmd(
+    'gh',
+    ['api', `repos/{owner}/{repo}/pulls/${prNumber}/reviews`, '--paginate'],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh api pulls/${prNumber}/reviews failed: ${res.stderr.trim()}`);
+  }
+  return JSON.parse(res.stdout || '[]');
+}
+
+async function fetchWorkflowRuns(repoRoot, workflow, branch) {
+  const res = await runCmd(
+    'gh',
+    [
+      'run',
+      'list',
+      '--workflow',
+      workflow,
+      '--branch',
+      branch,
+      '--limit',
+      '20',
+      '--json',
+      'databaseId,headSha,status,conclusion,updatedAt',
+    ],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh run list failed: ${res.stderr.trim()}`);
+  }
+  return JSON.parse(res.stdout || '[]');
+}
+
+async function triggerReviewWorkflow(repoRoot, workflow, prNumber) {
+  const res = await runCmd(
+    'gh',
+    ['workflow', 'run', workflow, '-f', `pr_number=${prNumber}`],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    throw new Error(`gh workflow run ${workflow} failed: ${res.stderr.trim()}`);
+  }
+}
+
+async function fetchPrDiff(repoRoot, prNumber) {
+  const res = await runCmd('gh', ['pr', 'diff', String(prNumber)], { cwd: repoRoot });
+  if (res.code !== 0) {
+    throw new Error(`gh pr diff ${prNumber} failed: ${res.stderr.trim()}`);
+  }
+  return res.stdout;
+}
+
+// ---------------------------------------------------------------------------
+// Status & Dry-Run Formatting
+// ---------------------------------------------------------------------------
+
+export function formatStatusTable(state) {
+  const prs = Object.values(state.prs || {});
+  const headers = ['ID', 'STATUS', 'PR', 'ROUNDS', 'BRANCH', 'HEAD', 'LAST ERROR'];
+  const rows = prs.map((p) => [
+    p.id,
+    p.status,
+    p.prNumber ? `#${p.prNumber}` : '-',
+    String(p.reviewRounds ?? 0),
+    p.branch,
+    p.headSha ? p.headSha.slice(0, 7) : '-',
+    p.lastError ? p.lastError.replace(/\s+/g, ' ').slice(0, 60) : '-',
+  ]);
+
+  const widths = headers.map((h, i) =>
+    Math.max(h.length, ...rows.map((r) => r[i].length)),
+  );
+  const fmtRow = (cols) => cols.map((c, i) => c.padEnd(widths[i])).join('  ');
+
+  const counts = {};
+  for (const p of prs) {
+    counts[p.status] = (counts[p.status] || 0) + 1;
+  }
+  const summary = Object.entries(counts)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(' ');
+
+  return [
+    `Slug: ${state.slug}  Repo: ${state.repo}  Updated: ${state.updatedAt || '-'}`,
+    fmtRow(headers),
+    widths.map((w) => '-'.repeat(w)).join('  '),
+    ...rows.map(fmtRow),
+    '',
+    `Summary (${prs.length} total): ${summary || 'none'}`,
+  ].join('\n');
+}
+
+function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }) {
+  const lines = [
+    `=== DRY RUN: ${opts.slug} ===`,
+    `Repo:          ${repoInfo.root} (${repoInfo.name})`,
+    `State dir:     ${stateDir}`,
+    `Worktree root: ${opts.worktreeRoot}`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} timeoutSec=${opts.timeoutSec}`,
+    '',
+    'Execution Waves:',
+  ];
+
+  waves.forEach((wave, idx) => {
+    lines.push(
+      `  Wave ${idx + 1}: ${wave
+        .map((pr) => `${pr.id} [${pr.branch}]${pr.dependsOn.length ? ` <- (${pr.dependsOn.join(', ')})` : ''}`)
+        .join(', ')}`,
+    );
+  });
+
+  lines.push('', 'Prompts & Worker Configs:');
+  for (const pr of dag) {
+    const model = pr.model || opts.model || '';
+    const effort = pr.effort || opts.effort || '';
+    const baseBranch = pr.dependsOn.length === 1 ? `<${pr.dependsOn[0]} branch or main>` : pr.base || 'main';
+    const depNotePaths = pr.dependsOn.map((depId) => path.join(stateDir, 'notes', `${depId}.md`));
+    const ownNotePath = path.join(stateDir, 'notes', `${pr.id}.md`);
+    const prompt = buildImplementPrompt({
+      pr,
+      planSlice: planSlices.get(pr.id),
+      depNotePaths,
+      ownNotePath,
+      baseBranch,
+    });
+    const config = buildOpenCodeConfig({
+      maxSteps: opts.maxSteps,
+      model,
+      modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
+    });
+
+    lines.push(
+      '',
+      `--- PR: ${pr.id} (branch: ${pr.branch}, model: ${model || 'default'}${effort ? `#${effort}` : ''}) ---`,
+      `OPENCODE_CONFIG_CONTENT=${JSON.stringify(config)}`,
+      'Prompt:',
+      prompt,
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+// ---------------------------------------------------------------------------
+// Sleep Helper with AbortSignal
+// ---------------------------------------------------------------------------
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator Loop
+// ---------------------------------------------------------------------------
+
+export async function runOrchestrator({
+  opts,
+  dag,
+  planSlices,
+  repoInfo,
+  stateDir,
+  stateStore,
+  gitMutex,
+  log = createLogger(),
+  deps = {},
+}) {
+  const dagById = new Map(dag.map((pr) => [pr.id, pr]));
+  const notesDir = path.join(stateDir, 'notes');
+  const logsDir = path.join(stateDir, 'logs');
+  await fsp.mkdir(notesDir, { recursive: true });
+  await fsp.mkdir(logsDir, { recursive: true });
+
+  const activeChildren = deps.activeChildren || new Set();
+  const activeWorkers = new Map(); // prId -> Promise
+  const abortController = new AbortController();
+  let shuttingDown = false;
+  let shutdownSignal = null;
+
+  const prepareWt = deps.prepareWorktree || prepareWorktree;
+  const runWorker = deps.runOpenCodeWorker || runOpenCodeWorker;
+  const getPrInfo = deps.fetchPrInfo || fetchPrInfo;
+  const getPrReviews = deps.fetchPrReviews || fetchPrReviews;
+  const getWorkflowRuns = deps.fetchWorkflowRuns || fetchWorkflowRuns;
+  const dispatchWorkflow = deps.triggerReviewWorkflow || triggerReviewWorkflow;
+  const getPrDiff = deps.fetchPrDiff || fetchPrDiff;
+  const checkConflicts = deps.hasWorktreeConflicts || hasWorktreeConflicts;
+  const getWorktreeHead =
+    deps.getWorktreeHead ||
+    (async (wtPath) => {
+      const res = await runCmd('git', ['-C', wtPath, 'rev-parse', 'HEAD']);
+      if (res.code !== 0) {
+        throw new Error(`git rev-parse HEAD failed: ${res.stderr.trim()}`);
+      }
+      return res.stdout.trim();
+    });
+
+  async function markBlocked(prId, reason) {
+    log('error', prId, `BLOCKED: ${reason}`);
+    await stateStore.update((s) => {
+      const p = s.prs[prId];
+      p.status = 'blocked';
+      p.lastError = reason;
+      p.updatedAt = new Date().toISOString();
+      p.finishedAt = p.updatedAt;
+    });
+  }
+
+  async function runImplementFlow(pr) {
+    const ownNotePath = path.join(notesDir, `${pr.id}.md`);
+    const logPath = path.join(logsDir, `${pr.id}.log`);
+    const depNotePaths = pr.dependsOn.map((depId) => path.join(notesDir, `${depId}.md`));
+
+    try {
+      const { worktreePath, baseBranch } = await prepareWt({
+        repoRoot: repoInfo.root,
+        repoName: repoInfo.name,
+        slug: opts.slug,
+        pr,
+        dagById,
+        worktreeRoot: opts.worktreeRoot,
+        gitMutex,
+      });
+
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'running';
+        p.worktreePath = worktreePath;
+        p.startedAt = p.startedAt || new Date().toISOString();
+        p.updatedAt = new Date().toISOString();
+        p.lastError = null;
+      });
+
+      const prompt = buildImplementPrompt({
+        pr,
+        planSlice: planSlices.get(pr.id),
+        depNotePaths,
+        ownNotePath,
+        baseBranch,
+      });
+
+      log('info', pr.id, `Starting implementation worker in ${worktreePath} (log: ${logPath})`);
+      const res = await runWorker({
+        worktreePath,
+        logPath,
+        slug: opts.slug,
+        prId: pr.id,
+        model: pr.model || opts.model || '',
+        effort: pr.effort || opts.effort || '',
+        maxSteps: opts.maxSteps,
+        timeoutSec: opts.timeoutSec,
+        prompt,
+        modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
+        activeChildren,
+      });
+
+      if (shuttingDown) {
+        return;
+      }
+
+      if (res.timedOut) {
+        await markBlocked(pr.id, `Implementation worker timed out after ${opts.timeoutSec}s`);
+        return;
+      }
+      if (res.code !== 0) {
+        await markBlocked(
+          pr.id,
+          `Implementation worker exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+        );
+        return;
+      }
+
+      if (await checkConflicts(worktreePath)) {
+        await markBlocked(pr.id, 'Git merge/rebase conflict detected in worktree after implementation');
+        return;
+      }
+
+      const prInfo = await getPrInfo(repoInfo.root, pr.branch);
+      if (!prInfo || !prInfo.number) {
+        await markBlocked(
+          pr.id,
+          `Worker exited 0 but no open PR found on GitHub for branch "${pr.branch}"`,
+        );
+        return;
+      }
+
+      const headSha = prInfo.headRefOid || (await getWorktreeHead(worktreePath));
+      log('info', pr.id, `PR #${prInfo.number} ready for review at ${headSha.slice(0, 7)}`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'reviewing';
+        p.prNumber = prInfo.number;
+        p.headSha = headSha;
+        p.triggeredReviewSha = null;
+        p.lastError = null;
+        p.updatedAt = new Date().toISOString();
+      });
+    } catch (err) {
+      if (!shuttingDown) {
+        await markBlocked(pr.id, err.message || String(err));
+      }
+    }
+  }
+
+  async function runFixFlow(pr, blockingReviews) {
+    const snap = stateStore.getSnapshot();
+    const prState = snap.prs[pr.id];
+    const nextRound = (prState.reviewRounds || 0) + 1;
+
+    if (nextRound > opts.maxReviewRounds) {
+      await markBlocked(
+        pr.id,
+        `Exhausted max review rounds (${opts.maxReviewRounds}) on PR #${prState.prNumber}`,
+      );
+      return;
+    }
+
+    const ownNotePath = path.join(notesDir, `${pr.id}.md`);
+    const logPath = path.join(logsDir, `${pr.id}.log`);
+    const worktreePath =
+      prState.worktreePath || path.join(opts.worktreeRoot, `${repoInfo.name}-${opts.slug}-${pr.id}`);
+
+    try {
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'fixing';
+        p.reviewRounds = nextRound;
+        p.updatedAt = new Date().toISOString();
+        p.lastError = null;
+      });
+
+      const reviewBody = blockingReviews
+        .map((r) => {
+          const author = r.user?.login || r.author?.login || 'reviewer';
+          return `### Review by @${author} (${r.state})\n${r.body || '(no body)'}`;
+        })
+        .join('\n\n');
+
+      const prDiff = await getPrDiff(repoInfo.root, prState.prNumber);
+      const prompt = buildFixPrompt({
+        pr,
+        prNumber: prState.prNumber,
+        reviewBody,
+        prDiff,
+        ownNotePath,
+        round: nextRound,
+        maxRounds: opts.maxReviewRounds,
+      });
+
+      log(
+        'info',
+        pr.id,
+        `Starting fresh fix worker (round ${nextRound}/${opts.maxReviewRounds}) for PR #${prState.prNumber}`,
+      );
+      const res = await runWorker({
+        worktreePath,
+        logPath,
+        slug: opts.slug,
+        prId: pr.id,
+        model: pr.model || opts.model || '',
+        effort: pr.effort || opts.effort || '',
+        maxSteps: opts.maxSteps,
+        timeoutSec: opts.timeoutSec,
+        prompt,
+        modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
+        activeChildren,
+      });
+
+      if (shuttingDown) {
+        return;
+      }
+
+      if (res.timedOut) {
+        await markBlocked(pr.id, `Fix worker round ${nextRound} timed out after ${opts.timeoutSec}s`);
+        return;
+      }
+      if (res.code !== 0) {
+        await markBlocked(
+          pr.id,
+          `Fix worker round ${nextRound} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+        );
+        return;
+      }
+
+      if (await checkConflicts(worktreePath)) {
+        await markBlocked(pr.id, `Git conflict detected in worktree after fix round ${nextRound}`);
+        return;
+      }
+
+      const prInfo = await getPrInfo(repoInfo.root, pr.branch);
+      const newSha = prInfo?.headRefOid || (await getWorktreeHead(worktreePath));
+      if (!newSha || newSha === prState.headSha) {
+        await markBlocked(
+          pr.id,
+          `Fix worker round ${nextRound} exited 0 without pushing a new commit (head still ${prState.headSha?.slice(0, 7)})`,
+        );
+        return;
+      }
+
+      log('info', pr.id, `Fix round ${nextRound} pushed ${newSha.slice(0, 7)}; resuming review polling`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'reviewing';
+        p.headSha = newSha;
+        p.triggeredReviewSha = null;
+        p.updatedAt = new Date().toISOString();
+      });
+    } catch (err) {
+      if (!shuttingDown) {
+        await markBlocked(pr.id, err.message || String(err));
+      }
+    }
+  }
+
+  const workflowConfig =
+    deps.fetchWorkflowRuns && opts.workflow && String(opts.workflow).toLowerCase() !== 'none'
+      ? { enabled: true, workflow: opts.workflow, reason: 'injected' }
+      : resolveReviewWorkflow(repoInfo.root, opts.workflow);
+  let workflowEnabled = workflowConfig.enabled;
+  if (!workflowEnabled) {
+    log('info', 'orchestrator', `Review workflow polling skipped: ${workflowConfig.reason}`);
+  }
+
+  async function pollReviewingPrs() {
+    const snap = stateStore.getSnapshot();
+    const reviewing = dag.filter(
+      (pr) => snap.prs[pr.id]?.status === 'reviewing' && !activeWorkers.has(pr.id),
+    );
+
+    for (const pr of reviewing) {
+      if (shuttingDown) {
+        return;
+      }
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!st || st.status !== 'reviewing' || !st.prNumber) {
+        continue;
+      }
+
+      try {
+        const reviewsPromise = getPrReviews(repoInfo.root, st.prNumber);
+        const runsPromise = workflowEnabled
+          ? getWorkflowRuns(repoInfo.root, workflowConfig.workflow, pr.branch).catch((err) => {
+              if (/could not find any workflows|not found|404/i.test(err.message || '')) {
+                workflowEnabled = false;
+                log(
+                  'info',
+                  'orchestrator',
+                  `Review workflow "${workflowConfig.workflow}" not found on GitHub; switching to PR-review-only polling`,
+                );
+                return [];
+              }
+              throw err;
+            })
+          : Promise.resolve([]);
+        const [reviews, runs] = await Promise.all([reviewsPromise, runsPromise]);
+
+        const updatedMs = Date.parse(st.updatedAt || 0) || 0;
+        const sincePushMs = updatedMs ? Date.now() - updatedMs : Infinity;
+        const decision = evaluateReviewState({
+          headSha: st.headSha,
+          reviews,
+          workflowRuns: runs,
+          workflowEnabled,
+          triggeredReviewSha: st.triggeredReviewSha,
+          sincePushMs,
+        });
+
+        if (decision.action === 'done') {
+          log('info', pr.id, `DONE (${decision.verdict}): ${decision.reason}`);
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.status = 'done';
+            p.lastError = null;
+            p.updatedAt = new Date().toISOString();
+            p.finishedAt = p.updatedAt;
+          });
+        } else if (decision.action === 'trigger_workflow' && workflowEnabled) {
+          log('info', pr.id, `${decision.reason}`);
+          await dispatchWorkflow(repoInfo.root, workflowConfig.workflow, st.prNumber);
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.triggeredReviewSha = st.headSha;
+            p.updatedAt = new Date().toISOString();
+          });
+        } else if (decision.action === 'request_changes') {
+          log('warn', pr.id, `Changes requested on PR #${st.prNumber}: ${decision.reason}`);
+          if ((st.reviewRounds || 0) >= opts.maxReviewRounds) {
+            await markBlocked(
+              pr.id,
+              `Exhausted max review rounds (${opts.maxReviewRounds}) on PR #${st.prNumber}`,
+            );
+          } else if (activeWorkers.size < opts.concurrency) {
+            const promise = runFixFlow(pr, decision.blockingReviews).finally(() => {
+              activeWorkers.delete(pr.id);
+            });
+            activeWorkers.set(pr.id, promise);
+          }
+        } else if (decision.action === 'blocked') {
+          await markBlocked(pr.id, decision.reason);
+        } else {
+          log('info', pr.id, `Polling PR #${st.prNumber}: ${decision.reason}`);
+        }
+      } catch (err) {
+        log('warn', pr.id, `Poll error (will retry next cycle): ${err.message}`);
+      }
+    }
+  }
+
+  function dispatchReadyPrs() {
+    if (shuttingDown) {
+      return;
+    }
+    const snap = stateStore.getSnapshot();
+    const ready = getReadyPrs(dag, snap.prs).filter((pr) => !activeWorkers.has(pr.id));
+    for (const pr of ready) {
+      if (activeWorkers.size >= opts.concurrency) {
+        break;
+      }
+      const promise = runImplementFlow(pr).finally(() => {
+        activeWorkers.delete(pr.id);
+      });
+      activeWorkers.set(pr.id, promise);
+    }
+  }
+
+  const handleSignal = (sig) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    shutdownSignal = sig;
+    log('warn', 'orchestrator', `Received ${sig}; stopping new dispatches and terminating active workers...`);
+    abortController.abort();
+    for (const child of activeChildren) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    const forceKill = setTimeout(() => {
+      for (const child of activeChildren) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+    }, 5000);
+    forceKill.unref();
+  };
+
+  if (!deps.disableSignalHandlers) {
+    process.on('SIGINT', handleSignal);
+    process.on('SIGTERM', handleSignal);
+  }
+
+  try {
+    while (!shuttingDown) {
+      dispatchReadyPrs();
+      await pollReviewingPrs();
+      // Re-dispatch immediately in case a PR just transitioned to `done` and unlocked dependents.
+      dispatchReadyPrs();
+
+      const snap = stateStore.getSnapshot();
+      const allStates = Object.values(snap.prs);
+      const anyReviewing = allStates.some((p) => p.status === 'reviewing');
+      const readyNow = getReadyPrs(dag, snap.prs).filter((pr) => !activeWorkers.has(pr.id));
+
+      if (activeWorkers.size === 0 && !anyReviewing && readyNow.length === 0) {
+        break;
+      }
+
+      if (activeWorkers.size > 0 && !anyReviewing) {
+        await Promise.race([
+          ...activeWorkers.values(),
+          sleepAbortable(opts.pollIntervalSec * 1000, abortController.signal),
+        ]);
+      } else {
+        await Promise.race([
+          ...(activeWorkers.size > 0 ? activeWorkers.values() : []),
+          sleepAbortable(opts.pollIntervalSec * 1000, abortController.signal),
+        ]);
+      }
+    }
+
+    if (activeWorkers.size > 0) {
+      await Promise.allSettled([...activeWorkers.values()]);
+    }
+    await stateStore.flush();
+  } finally {
+    if (!deps.disableSignalHandlers) {
+      process.off('SIGINT', handleSignal);
+      process.off('SIGTERM', handleSignal);
+    }
+  }
+
+  const finalState = stateStore.getSnapshot();
+  return { state: finalState, shutdownSignal };
+}
+
+// ---------------------------------------------------------------------------
+// CLI Entrypoint
+// ---------------------------------------------------------------------------
+
+async function main(argv = process.argv.slice(2)) {
+  const opts = parseCliArgs(argv);
+  if (opts.help) {
+    printUsage(process.stdout);
+    return 0;
+  }
+
+  const repoInfo = await resolveRepoInfo(opts.repo);
+  const stateDir = path.join(opts.stateRoot, repoInfo.name, opts.slug);
+  const statePath = path.join(stateDir, 'state.json');
+  const lockPath = path.join(stateDir, 'orchestrator.lock');
+
+  if (opts.status) {
+    if (!fs.existsSync(statePath)) {
+      process.stderr.write(`No state found for slug "${opts.slug}" at ${statePath}\n`);
+      return 1;
+    }
+    const store = new StateStore(statePath);
+    const snap = await store.load();
+    process.stdout.write(`${formatStatusTable(snap)}\n`);
+    return 0;
+  }
+
+  let rawDag;
+  try {
+    rawDag = JSON.parse(await fsp.readFile(opts.dag, 'utf8'));
+  } catch (err) {
+    throw new Error(`Failed to read DAG file "${opts.dag}": ${err.message}`);
+  }
+  const dag = validateDag(rawDag);
+  const waves = computeExecutionWaves(dag);
+  const { slices: planSlices } = await loadPlanSlices(
+    opts.plan,
+    dag.map((pr) => pr.id),
+  );
+
+  if (opts.dryRun) {
+    process.stdout.write(formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }));
+    return 0;
+  }
+
+  if (!repoInfo.isGitRepo) {
+    throw new Error(`Target path is not a git repository: ${opts.repo}`);
+  }
+
+  await ensureCommandAvailable('git');
+  await ensureCommandAvailable('gh');
+  await ensureCommandAvailable(process.env.OPENCODE_BIN || 'opencode');
+
+  const log = createLogger(process.stdout);
+  await acquirePidLock(lockPath);
+  try {
+    const store = new StateStore(statePath);
+    let existing = null;
+    if (fs.existsSync(statePath)) {
+      existing = await store.load();
+      log('info', 'orchestrator', `Resuming existing state from ${statePath}`);
+    }
+    const initialState = reconcileStateOnResume(existing, dag, {
+      slug: opts.slug,
+      repo: repoInfo.name,
+      retryBlocked: opts.retryBlocked,
+    });
+    await store.saveInitial(initialState);
+
+    log(
+      'info',
+      'orchestrator',
+      `Starting slug="${opts.slug}" repo="${repoInfo.name}" prs=${dag.length} concurrency=${opts.concurrency}`,
+    );
+
+    const gitMutex = new AsyncMutex();
+    const { state, shutdownSignal } = await runOrchestrator({
+      opts,
+      dag,
+      planSlices,
+      repoInfo,
+      stateDir,
+      stateStore: store,
+      gitMutex,
+      log,
+    });
+
+    process.stdout.write(`\n${formatStatusTable(state)}\n`);
+
+    if (shutdownSignal === 'SIGINT') {
+      return 130;
+    }
+    if (shutdownSignal === 'SIGTERM') {
+      return 143;
+    }
+
+    const allDone = Object.values(state.prs).every((p) => p.status === 'done');
+    return allDone ? 0 : 1;
+  } finally {
+    await releasePidLock(lockPath);
+  }
+}
+
+const isDirectExecution = (() => {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectExecution) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      process.stderr.write(`[${formatTimestamp()}] [ERROR] ${err.message}\n`);
+      process.exitCode = 1;
+    },
+  );
+}
