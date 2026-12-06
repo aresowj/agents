@@ -27,11 +27,13 @@ import {
   getReadyPrs,
   loadPlanSlices,
   markPrReady,
+  mergePr,
   parseCliArgs,
   parseSlurpedJsonArray,
   reachesUntil,
   reconcileStateOnResume,
   releasePidLock,
+  resolveRepoInfo,
   resolveReviewWorkflow,
   runOrchestrator,
   validateDag,
@@ -1756,5 +1758,351 @@ describe('CLI --dry-run and --status smoke tests', () => {
     assert.match(fixPrompt, /PR #7/);
     assert.match(fixPrompt, /Please fix edge case/);
     assert.match(fixPrompt, /\+const x = 1;/);
+  });
+});
+describe('Opt-in --auto-merge', () => {
+  it('parses --auto-merge/--merge-method, defaults off/squash, implies --until merged, rejects invalid methods', () => {
+    const base = ['--slug', 's', '--plan', './plan.md', '--dag', './dag.json'];
+    const defaults = parseCliArgs(base);
+    assert.equal(defaults.autoMerge, false);
+    assert.equal(defaults.mergeMethod, 'squash');
+    assert.equal(defaults.until, 'ready_to_merge');
+
+    const implied = parseCliArgs([...base, '--auto-merge']);
+    assert.equal(implied.autoMerge, true);
+    assert.equal(implied.mergeMethod, 'squash');
+    assert.equal(implied.until, 'merged');
+
+    const rebase = parseCliArgs([...base, '--auto-merge', '--merge-method', 'rebase']);
+    assert.equal(rebase.mergeMethod, 'rebase');
+    assert.equal(rebase.until, 'merged');
+
+    const explicit = parseCliArgs([...base, '--auto-merge', '--until', 'ready_to_merge']);
+    assert.equal(explicit.autoMerge, true);
+    assert.equal(explicit.until, 'ready_to_merge');
+
+    assert.throws(
+      () => parseCliArgs([...base, '--merge-method', 'fast-forward']),
+      /Invalid --merge-method/i,
+    );
+  });
+
+  it('shows autoMerge settings in the --dry-run header without merging', async () => {
+    const dir = await makeTempDir();
+    try {
+      const planPath = path.join(dir, 'plan.md');
+      await fsp.writeFile(planPath, '# Plan\n\n## pr-1\nWork.\n');
+      const dagPath = path.join(dir, 'dag.json');
+      await fsp.writeFile(dagPath, JSON.stringify([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]));
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        SCRIPT_PATH,
+        '--slug',
+        'automerge-dry',
+        '--plan',
+        planPath,
+        '--dag',
+        dagPath,
+        '--state-root',
+        path.join(dir, 'state-root'),
+        '--auto-merge',
+        '--dry-run',
+      ]);
+
+      assert.match(stdout, /autoMerge=true mergeMethod=squash/);
+      assert.match(stdout, /until=merged/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves PRs at ready_to_merge without calling mergePr when --auto-merge is off', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'no-automerge', repo: 'demo' }),
+      );
+
+      const mergeCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'no-automerge',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+          autoMerge: false,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async () => ({ code: 0, signal: null, timedOut: false, error: null }),
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 101, headRefOid: 'sha-1', isDraft: false }),
+          fetchPrReviews: async () => [
+            {
+              id: 1001,
+              commit_id: 'sha-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          mergePr: async (...args) => {
+            mergeCalls.push(args);
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.deepEqual(mergeCalls, []);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-merges on ready_to_merge and unblocks multi-dependency PRs', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([
+        { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+        { id: 'pr-2', branch: 'feat/2', dependsOn: [] },
+        { id: 'pr-3', branch: 'feat/3', dependsOn: ['pr-1', 'pr-2'] },
+      ]);
+      const { slices } = extractPlanSectionsFromMarkdown(
+        '# Plan\n\n## pr-1\nOne.\n\n## pr-2\nTwo.\n\n## pr-3\nThree.\n',
+        ['pr-1', 'pr-2', 'pr-3'],
+      );
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'automerge-e2e', repo: 'demo' }),
+      );
+
+      const shaByBranch = { 'feat/1': 'sha-1', 'feat/2': 'sha-2', 'feat/3': 'sha-3' };
+      const numberByBranch = { 'feat/1': 111, 'feat/2': 112, 'feat/3': 113 };
+      const mergedNumbers = new Set();
+      const mergeCalls = [];
+      const implementCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'automerge-e2e',
+          concurrency: 2,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async ({ pr }) => ({
+            worktreePath: path.join(dir, 'wt', pr.id),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prId, prompt }) => {
+            if (!prompt.includes('Blocking Review Feedback')) {
+              implementCalls.push(prId);
+            }
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async (_root, branch) => ({
+            number: numberByBranch[branch],
+            headRefOid: shaByBranch[branch],
+            isDraft: false,
+          }),
+          fetchPrReviews: async (_root, prNumber) => {
+            const sha = Object.entries(numberByBranch).find(([, n]) => n === prNumber)?.[0];
+            return [
+              {
+                id: 2000 + prNumber,
+                commit_id: sha ? shaByBranch[sha] : 'sha-x',
+                state: 'APPROVED',
+                body: 'LGTM',
+                user: { login: 'reviewer' },
+                submitted_at: '2026-01-01T00:05:00Z',
+              },
+            ];
+          },
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async (_root, prNumber) => (mergedNumbers.has(prNumber) ? 'MERGED' : 'OPEN'),
+          mergePr: async (root, prNumber, method) => {
+            mergeCalls.push({ root, prNumber, method });
+            mergedNumbers.add(prNumber);
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.equal(mergeCalls.length, 3);
+      assert.ok(mergeCalls.every((c) => c.method === 'squash'));
+      assert.deepEqual(
+        mergeCalls.map((c) => c.prNumber).sort(),
+        [111, 112, 113],
+      );
+      assert.equal(state.prs['pr-1'].status, 'merged');
+      assert.equal(state.prs['pr-2'].status, 'merged');
+      assert.equal(state.prs['pr-3'].status, 'merged');
+      // pr-3 (multi-dependency) only started implementing after both parents merged.
+      assert.ok(implementCalls.includes('pr-3'));
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks the PR blocked with the gh error when auto-merge fails', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'automerge-fail', repo: 'demo' }),
+      );
+
+      const mergeCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'automerge-fail',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+          autoMerge: true,
+          mergeMethod: 'squash',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async () => ({ code: 0, signal: null, timedOut: false, error: null }),
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 101, headRefOid: 'sha-1', isDraft: false }),
+          fetchPrReviews: async () => [
+            {
+              id: 1002,
+              commit_id: 'sha-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          mergePr: async () => {
+            mergeCalls.push(101);
+            throw new Error('gh pr merge 101 failed: Base branch was modified; pull and try again');
+          },
+          markPrReady: async () => {},
+        },
+      });
+
+      // Exactly one merge attempt, then blocked (no infinite retry loop).
+      assert.deepEqual(mergeCalls, [101]);
+      assert.equal(state.prs['pr-1'].status, 'blocked');
+      assert.match(state.prs['pr-1'].lastError, /Base branch was modified/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Worktree-safe repo name (resolveRepoInfo)', () => {
+  it('returns the same canonical repo name from the main checkout and a linked worktree', async () => {
+    const dir = await makeTempDir();
+    try {
+      const mainRepo = path.join(dir, 'my-cool-repo');
+      await fsp.mkdir(mainRepo, { recursive: true });
+      await execFileAsync('git', ['init'], { cwd: mainRepo });
+      await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: mainRepo });
+      await execFileAsync('git', ['config', 'user.name', 'Test'], { cwd: mainRepo });
+      await fsp.writeFile(path.join(mainRepo, 'README.md'), 'hi\n');
+      await execFileAsync('git', ['add', '.'], { cwd: mainRepo });
+      await execFileAsync('git', ['commit', '-m', 'init'], { cwd: mainRepo });
+      const wt = path.join(dir, 'some-worktree');
+      await execFileAsync('git', ['-C', mainRepo, 'worktree', 'add', wt]);
+
+      const fromMain = await resolveRepoInfo(mainRepo);
+      const fromWt = await resolveRepoInfo(wt);
+      assert.equal(fromMain.isGitRepo, true);
+      assert.equal(fromWt.isGitRepo, true);
+      assert.equal(fromMain.name, 'my-cool-repo');
+      assert.equal(fromWt.name, 'my-cool-repo');
+      assert.notEqual(fromWt.root, fromMain.root);
+      assert.equal(path.basename(fromWt.root), 'some-worktree');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 });

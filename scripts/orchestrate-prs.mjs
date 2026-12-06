@@ -43,6 +43,9 @@
  *   --keep-draft               Keep PRs as draft (skip automatic `gh pr ready` before review polling;
  *                              also waives the non-draft gate for `ready_to_merge`)
  *   --until <state>            Completion target per PR: `ready_to_merge` (default) or `merged`
+ *   --auto-merge               Merge each PR via `gh pr merge` once it reaches ready_to_merge
+ *                              (default: off; implies --until merged unless --until is set)
+ *   --merge-method <m>         Merge method for --auto-merge: squash (default), merge, or rebase
  *   --wait-ci / --no-wait-ci   Gate `ready_to_merge` on required CI checks (default: wait)
  *   --state-root <path>        Override ~/.local/state/pr-orchestrator
  *   --worktree-root <path>     Override ~/worktrees
@@ -68,6 +71,8 @@
  *   any active state -> blocked (on unrecoverable failure; --retry-blocked resets to pending)
  * Single-dependency PRs unlock once the parent reaches ready_to_merge (or merged);
  * multi-dependency PRs unlock only once all parents are merged.
+ * With --auto-merge, a ready_to_merge PR is merged via `gh pr merge --<method> --delete-branch`;
+ * a failed merge marks the PR blocked (with the gh error) instead of retrying forever.
  */
 
 import { spawn, execFile } from 'node:child_process';
@@ -88,7 +93,9 @@ const DEFAULT_MAX_STEPS = 0;
 const DEFAULT_MAX_FIX_STEPS = 0;
 const DEFAULT_TIMEOUT_SEC = 1800;
 const DEFAULT_UNTIL = 'ready_to_merge';
+const DEFAULT_MERGE_METHOD = 'squash';
 const VALID_UNTIL = new Set(['ready_to_merge', 'merged']);
+const VALID_MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
 const DEFAULT_WORKFLOW = 'on-demand-pr-review.yml';
 const DEFAULT_DEBOUNCE_GRACE_MS = 20_000;
 const MAX_DIFF_CHARS = 120_000;
@@ -184,6 +191,8 @@ export function printUsage(stream = process.stdout) {
       `  --workflow <file>          Review workflow filename (default: ${DEFAULT_WORKFLOW})`,
       '  --keep-draft               Keep PRs as draft (skip automatic `gh pr ready`; waives non-draft gate)',
       `  --until <state>            Completion target per PR: ready_to_merge or merged (default: ${DEFAULT_UNTIL})`,
+      '  --auto-merge               Merge each PR with gh pr merge once ready_to_merge (implies --until merged unless --until is set)',
+      `  --merge-method <m>         Merge method for --auto-merge: squash, merge, or rebase (default: ${DEFAULT_MERGE_METHOD})`,
       '  --wait-ci                  Gate ready_to_merge on required CI checks (default: true; pass --no-wait-ci to skip)',
       '  --state-root <path>        Override ~/.local/state/pr-orchestrator',
       '  --worktree-root <path>     Override ~/worktrees',
@@ -217,7 +226,9 @@ export function parseCliArgs(argv) {
       status: { type: 'boolean', default: false },
       'retry-blocked': { type: 'boolean', default: false },
       'keep-draft': { type: 'boolean', default: false },
-      until: { type: 'string', default: DEFAULT_UNTIL },
+      until: { type: 'string' },
+      'auto-merge': { type: 'boolean', default: false },
+      'merge-method': { type: 'string', default: DEFAULT_MERGE_METHOD },
       'wait-ci': { type: 'boolean', default: true },
       'no-wait-ci': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
@@ -234,9 +245,18 @@ export function parseCliArgs(argv) {
       ? maxSteps
       : parseNonNegativeInt(values['max-fix-steps'], '--max-fix-steps');
 
-  const until = String(values.until || DEFAULT_UNTIL).trim();
+  const mergeMethod = String(values['merge-method'] ?? DEFAULT_MERGE_METHOD).trim().toLowerCase();
+  if (!VALID_MERGE_METHODS.has(mergeMethod)) {
+    throw new Error(`Invalid --merge-method "${values['merge-method']}": must be one of ${[...VALID_MERGE_METHODS].join(', ')}`);
+  }
+
+  let until = String(values.until ?? DEFAULT_UNTIL).trim();
   if (!VALID_UNTIL.has(until)) {
     throw new Error(`Invalid --until "${values.until}": must be one of ${[...VALID_UNTIL].join(', ')}`);
+  }
+  const autoMerge = values['auto-merge'] === true;
+  if (autoMerge && values.until === undefined) {
+    until = 'merged';
   }
 
   const opts = {
@@ -261,6 +281,8 @@ export function parseCliArgs(argv) {
     retryBlocked: values['retry-blocked'],
     keepDraft: values['keep-draft'],
     until,
+    autoMerge,
+    mergeMethod,
     waitCi: values['no-wait-ci'] ? false : values['wait-ci'] !== false,
   };
 
@@ -781,6 +803,7 @@ export function createInitialPrState(pr) {
     startedAt: null,
     updatedAt: null,
     finishedAt: null,
+    mergeAttempted: false,
   };
 }
 
@@ -851,6 +874,7 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
       existing.reviewRounds = 0;
       existing.lastError = null;
       existing.finishedAt = null;
+      existing.mergeAttempted = false;
       existing.updatedAt = now;
     }
   }
@@ -1274,11 +1298,36 @@ async function ensureCommandAvailable(cmd) {
   }
 }
 
-async function resolveRepoInfo(repoPath) {
+export async function resolveRepoInfo(repoPath) {
   const res = await runCmd('git', ['-C', repoPath, 'rev-parse', '--show-toplevel']);
   if (res.code === 0 && res.stdout.trim()) {
     const root = res.stdout.trim();
-    return { root, name: sanitizeName(path.basename(root)), isGitRepo: true };
+    // Canonical repo name from the common git dir so every worktree of the
+    // same repo shares one state directory (root stays per-checkout).
+    let name = sanitizeName(path.basename(root));
+    const absCommon = await runCmd('git', [
+      '-C',
+      repoPath,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    ]);
+    let commonDir = absCommon.code === 0 ? absCommon.stdout.trim() : '';
+    if (!commonDir) {
+      const relCommon = await runCmd('git', ['-C', repoPath, 'rev-parse', '--git-common-dir']);
+      if (relCommon.code === 0 && relCommon.stdout.trim()) {
+        commonDir = path.resolve(root, relCommon.stdout.trim());
+      }
+    }
+    if (commonDir) {
+      const normalized = commonDir.replace(/\\/g, '/');
+      if (normalized.endsWith('/.git')) {
+        name = sanitizeName(path.basename(path.dirname(normalized)));
+      } else {
+        name = sanitizeName(path.basename(normalized).replace(/\.git$/, ''));
+      }
+    }
+    return { root, name, isGitRepo: true };
   }
   const abs = path.resolve(repoPath);
   return { root: abs, name: sanitizeName(path.basename(abs)), isGitRepo: false };
@@ -1587,6 +1636,17 @@ export async function markPrReady(repoRoot, prNumber) {
   }
 }
 
+export async function mergePr(repoRoot, prNumber, mergeMethod = DEFAULT_MERGE_METHOD) {
+  const method = String(mergeMethod || DEFAULT_MERGE_METHOD).trim() || DEFAULT_MERGE_METHOD;
+  const res = await runCmd('gh', ['pr', 'merge', String(prNumber), `--${method}`, '--delete-branch'], {
+    cwd: repoRoot,
+  });
+  if (res.code !== 0) {
+    throw new Error(`gh pr merge ${prNumber} failed: ${res.stderr.trim()}`);
+  }
+  return res.stdout;
+}
+
 export async function fetchPrMergeState(repoRoot, prNumber) {
   const res = await runCmd('gh', ['pr', 'view', String(prNumber), '--json', 'state'], {
     cwd: repoRoot,
@@ -1821,7 +1881,7 @@ function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }
     `Repo:          ${repoInfo.root} (${repoInfo.name})`,
     `State dir:     ${stateDir}`,
     `Worktree root: ${opts.worktreeRoot}`,
-    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} timeoutSec=${opts.timeoutSec} until=${opts.until} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
     '',
     'Execution Waves:',
   ];
@@ -1926,6 +1986,7 @@ export async function runOrchestrator({
   const checkConflicts = deps.hasWorktreeConflicts || hasWorktreeConflicts;
   const markReady = deps.markPrReady || markPrReady;
   const getPrMergeState = deps.fetchPrMergeState || fetchPrMergeState;
+  const doMerge = deps.mergePr || mergePr;
   const getPrChecks = deps.fetchPrChecks || fetchPrChecks;
   const hasCommitsAhead =
     deps.hasCommitsAhead ||
@@ -2430,6 +2491,37 @@ export async function runOrchestrator({
             p.updatedAt = new Date().toISOString();
             p.finishedAt = p.updatedAt;
           });
+          continue;
+        }
+        // Opt-in auto-merge: merge exactly once per PR (mergeAttempted), so a
+        // failed merge marks the PR blocked instead of retrying every cycle.
+        if (opts.autoMerge === true && !st.mergeAttempted) {
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.mergeAttempted = true;
+            p.updatedAt = new Date().toISOString();
+          });
+          const method = opts.mergeMethod || DEFAULT_MERGE_METHOD;
+          log('info', pr.id, `Auto-merging PR #${st.prNumber} (gh pr merge --${method} --delete-branch)`);
+          try {
+            await doMerge(repoInfo.root, st.prNumber, method);
+          } catch (mergeErr) {
+            await markBlocked(pr.id, `Auto-merge failed for PR #${st.prNumber}: ${mergeErr.message || mergeErr}`);
+            continue;
+          }
+          const afterMergeState = await getPrMergeState(repoInfo.root, st.prNumber).catch(() => null);
+          if (afterMergeState === 'MERGED') {
+            log('info', pr.id, `PR #${st.prNumber} auto-merged`);
+            await stateStore.update((s) => {
+              const p = s.prs[pr.id];
+              p.status = 'merged';
+              p.lastError = null;
+              p.updatedAt = new Date().toISOString();
+              p.finishedAt = p.updatedAt;
+            });
+          } else {
+            log('info', pr.id, `PR #${st.prNumber} merge accepted; waiting for MERGED state`);
+          }
         }
       } catch (err) {
         log('warn', pr.id, `Poll error (will retry next cycle): ${err.message}`);
