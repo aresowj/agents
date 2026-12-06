@@ -1,0 +1,30 @@
+[
+  {
+    "id": "pr-1-schema",
+    "branch": "feat/auth-overhaul-schema",
+    "dependsOn": [],
+    "base": "main",
+    "model": "openrouter/anthropic/claude-sonnet-4",
+    "effort": "high"
+  },
+  {
+    "id": "pr-2-token-utils",
+    "branch": "feat/auth-overhaul-tokens",
+    "dependsOn": [],
+    "model": "openrouter/anthropic/claude-sonnet-4",
+    "effort": "medium"
+  },
+  {
+    "id": "pr-3-middleware",
+    "branch": "feat/auth-overhaul-middleware",
+    "dependsOn": ["pr-1-schema"],
+    "model": "openrouter/anthropic/claude-sonnet-4"
+  },
+  {
+    "id": "pr-4-endpoints",
+    "branch": "feat/auth-overhaul-endpoints",
+    "dependsOn": ["pr-2-token-utils", "pr-3-middleware"],
+    "model": "openrouter/anthropic/claude-sonnet-4",
+    "effort": "high"
+  }
+]

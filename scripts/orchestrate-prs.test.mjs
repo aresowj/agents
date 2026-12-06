@@ -1,0 +1,1018 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import {
+  AsyncMutex,
+  StateStore,
+  acquirePidLock,
+  buildFixPrompt,
+  buildImplementPrompt,
+  buildOpenCodeArgs,
+  buildOpenCodeConfig,
+  buildWorkflowDispatchArgs,
+  computeExecutionWaves,
+  evaluateReviewState,
+  extractPlanSectionsFromMarkdown,
+  formatBlockingReviewFeedback,
+  formatStatusTable,
+  getReadyPrs,
+  loadPlanSlices,
+  parseCliArgs,
+  parseSlurpedJsonArray,
+  reconcileStateOnResume,
+  releasePidLock,
+  resolveReviewWorkflow,
+  runOrchestrator,
+  validateDag,
+} from './orchestrate-prs.mjs';
+
+const execFileAsync = promisify(execFile);
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_PATH = path.join(SCRIPT_DIR, 'orchestrate-prs.mjs');
+const EXAMPLE_DAG_PATH = path.join(SCRIPT_DIR, 'orchestrate-prs.dag.example.json');
+
+async function makeTempDir(prefix = 'orchestrate-prs-test-') {
+  return fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+}
+
+describe('DAG validation & wave scheduling', () => {
+  it('computes parallel waves for a valid multi-level DAG', () => {
+    const dag = validateDag([
+      { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+      { id: 'pr-2', branch: 'feat/2', dependsOn: [] },
+      { id: 'pr-3', branch: 'feat/3', dependsOn: ['pr-1'] },
+      { id: 'pr-4', branch: 'feat/4', dependsOn: ['pr-2', 'pr-3'] },
+    ]);
+
+    const waves = computeExecutionWaves(dag);
+    assert.deepEqual(
+      waves.map((w) => w.map((p) => p.id)),
+      [['pr-1', 'pr-2'], ['pr-3'], ['pr-4']],
+    );
+  });
+
+  it('rejects dependency cycles', () => {
+    assert.throws(
+      () =>
+        validateDag([
+          { id: 'pr-a', branch: 'feat/a', dependsOn: ['pr-c'] },
+          { id: 'pr-b', branch: 'feat/b', dependsOn: ['pr-a'] },
+          { id: 'pr-c', branch: 'feat/c', dependsOn: ['pr-b'] },
+        ]),
+      /dependency cycle/i,
+    );
+  });
+
+  it('rejects self-dependency, missing dependsOn, duplicate IDs, and duplicate branches', () => {
+    assert.throws(
+      () => validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: ['pr-1'] }]),
+      /cannot depend on itself/i,
+    );
+    assert.throws(
+      () => validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: ['pr-missing'] }]),
+      /unknown PR id/i,
+    );
+    assert.throws(
+      () =>
+        validateDag([
+          { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+          { id: 'pr-1', branch: 'feat/2', dependsOn: [] },
+        ]),
+      /Duplicate PR id/i,
+    );
+    assert.throws(
+      () =>
+        validateDag([
+          { id: 'pr-1', branch: 'feat/same', dependsOn: [] },
+          { id: 'pr-2', branch: 'feat/same', dependsOn: [] },
+        ]),
+      /Duplicate branch name/i,
+    );
+    assert.throws(() => validateDag([]), /non-empty JSON array/i);
+  });
+
+  it('selects only pending PRs whose dependencies are all done', () => {
+    const dag = validateDag([
+      { id: 'pr-1', branch: 'b1', dependsOn: [] },
+      { id: 'pr-2', branch: 'b2', dependsOn: [] },
+      { id: 'pr-3', branch: 'b3', dependsOn: ['pr-1'] },
+      { id: 'pr-4', branch: 'b4', dependsOn: ['pr-1', 'pr-2'] },
+    ]);
+
+    const ready = getReadyPrs(dag, {
+      'pr-1': { status: 'done' },
+      'pr-2': { status: 'running' },
+      'pr-3': { status: 'pending' },
+      'pr-4': { status: 'pending' },
+    });
+    assert.deepEqual(
+      ready.map((p) => p.id),
+      ['pr-3'],
+    );
+  });
+});
+
+describe('Concurrent atomic state.json writes', () => {
+  it('serializes concurrent mutations without lost updates or leftover tmp files', async () => {
+    const dir = await makeTempDir();
+    try {
+      const statePath = path.join(dir, 'state.json');
+      const store = new StateStore(statePath);
+      await store.saveInitial({ version: 1, count: 0, touched: [] });
+
+      const updates = Array.from({ length: 25 }, (_, i) =>
+        store.update(async (draft) => {
+          // Interleave async ticks to surface any race if serialization were broken.
+          await new Promise((r) => setTimeout(r, (25 - i) % 4));
+          draft.count += 1;
+          draft.touched.push(i);
+        }),
+      );
+      await Promise.all(updates);
+
+      const disk = JSON.parse(await fsp.readFile(statePath, 'utf8'));
+      assert.equal(disk.count, 25);
+      assert.equal(disk.touched.length, 25);
+      assert.deepEqual(
+        [...disk.touched].sort((a, b) => a - b),
+        Array.from({ length: 25 }, (_, i) => i),
+      );
+
+      const entries = await fsp.readdir(dir);
+      assert.deepEqual(entries, ['state.json']);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Git metadata mutex serialization', () => {
+  it('ensures mutual exclusion and recovers after a rejected task', async () => {
+    const mutex = new AsyncMutex();
+    let active = 0;
+    let maxActive = 0;
+    const order = [];
+
+    const task = (name, delayMs, shouldFail = false) =>
+      mutex.withLock(async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        order.push(`start:${name}`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        order.push(`end:${name}`);
+        active -= 1;
+        if (shouldFail) {
+          throw new Error(`boom:${name}`);
+        }
+        return name;
+      });
+
+    const results = await Promise.allSettled([
+      task('a', 15, false),
+      task('b', 10, true),
+      task('c', 5, false),
+    ]);
+
+    assert.equal(maxActive, 1);
+    assert.deepEqual(order, ['start:a', 'end:a', 'start:b', 'end:b', 'start:c', 'end:c']);
+    assert.equal(results[0].status, 'fulfilled');
+    assert.equal(results[1].status, 'rejected');
+    assert.equal(results[2].status, 'fulfilled');
+  });
+});
+
+describe('PID lockfile & stale-PID recovery', () => {
+  it('blocks when an active PID holds the lock and recovers when PID is stale', async () => {
+    const dir = await makeTempDir();
+    try {
+      const lockPath = path.join(dir, 'orchestrator.lock');
+
+      // Acquire lock as PID 1111
+      await acquirePidLock(lockPath, { pid: 1111, checkAlive: () => true });
+
+      // Another process should be rejected while PID 1111 is alive
+      await assert.rejects(
+        () => acquirePidLock(lockPath, { pid: 2222, checkAlive: (p) => p === 1111 }),
+        /PID 1111.*already running/i,
+      );
+
+      // Once PID 1111 is dead, PID 2222 recovers the stale lock
+      await acquirePidLock(lockPath, { pid: 2222, checkAlive: () => false });
+      const content = JSON.parse(await fsp.readFile(lockPath, 'utf8'));
+      assert.equal(content.pid, 2222);
+
+      // Releasing with wrong PID does not delete the lock
+      await releasePidLock(lockPath, 1111);
+      assert.equal(fs.existsSync(lockPath), true);
+
+      // Releasing with owner PID deletes the lock
+      await releasePidLock(lockPath, 2222);
+      assert.equal(fs.existsSync(lockPath), false);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Crash resume & --retry-blocked reconciliation', () => {
+  it('resumes interrupted running/fixing PRs cleanly and honors retryBlocked', () => {
+    const dag = validateDag([
+      { id: 'pr-1', branch: 'b1', dependsOn: [] },
+      { id: 'pr-2', branch: 'b2', dependsOn: [] },
+      { id: 'pr-3', branch: 'b3', dependsOn: ['pr-1'] },
+      { id: 'pr-4', branch: 'b4', dependsOn: [] },
+      { id: 'pr-5', branch: 'b5', dependsOn: [] },
+    ]);
+
+    const crashedState = {
+      version: 1,
+      slug: 's1',
+      repo: 'demo',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T01:00:00.000Z',
+      prs: {
+        'pr-1': { id: 'pr-1', branch: 'b1', dependsOn: [], status: 'done', prNumber: 10, headSha: 'aaa' },
+        'pr-2': { id: 'pr-2', branch: 'b2', dependsOn: [], status: 'running', prNumber: null, headSha: null },
+        'pr-3': { id: 'pr-3', branch: 'b3', dependsOn: ['pr-1'], status: 'fixing', prNumber: 12, headSha: 'bbb', reviewRounds: 1 },
+        'pr-4': { id: 'pr-4', branch: 'b4', dependsOn: [], status: 'blocked', prNumber: 13, headSha: 'ccc', reviewRounds: 3, lastError: 'exhausted' },
+      },
+    };
+
+    const resumed = reconcileStateOnResume(crashedState, dag, { slug: 's1', repo: 'demo', retryBlocked: false });
+    assert.equal(resumed.prs['pr-1'].status, 'done');
+    assert.equal(resumed.prs['pr-2'].status, 'pending');
+    assert.equal(resumed.prs['pr-3'].status, 'reviewing');
+    assert.equal(resumed.prs['pr-4'].status, 'blocked');
+    assert.equal(resumed.prs['pr-5'].status, 'pending');
+
+    const retried = reconcileStateOnResume(crashedState, dag, { slug: 's1', repo: 'demo', retryBlocked: true });
+    assert.equal(retried.prs['pr-4'].status, 'pending');
+    assert.equal(retried.prs['pr-4'].reviewRounds, 0);
+    assert.equal(retried.prs['pr-4'].lastError, null);
+  });
+});
+
+describe('Plan section extraction', () => {
+  it('extracts overview + ## <pr-id> sections from a single markdown file and ignores fenced headings', () => {
+    const md = [
+      '# Feature Plan',
+      'Shared context for all PRs.',
+      '',
+      '## Architecture Notes',
+      'Shared architecture detail.',
+      '',
+      '## pr-1: Schema',
+      'Implement schema changes.',
+      '### Sub-task',
+      '```markdown',
+      '## pr-2',
+      'Not a real heading inside code fence',
+      '```',
+      '',
+      '## `pr-2` — API Layer',
+      'Implement API endpoints.',
+    ].join('\n');
+
+    const { overview, slices } = extractPlanSectionsFromMarkdown(md, ['pr-1', 'pr-2']);
+    assert.match(overview, /Shared context for all PRs/);
+    assert.match(overview, /Shared architecture detail/);
+
+    assert.match(slices.get('pr-1').section, /Implement schema changes/);
+    assert.match(slices.get('pr-1').section, /Not a real heading inside code fence/);
+    assert.doesNotMatch(slices.get('pr-1').section, /Implement API endpoints/);
+
+    assert.match(slices.get('pr-2').section, /Implement API endpoints/);
+    assert.doesNotMatch(slices.get('pr-2').section, /Implement schema changes/);
+  });
+
+  it('loads overview.md + <pr-id>.md from a plan directory', async () => {
+    const dir = await makeTempDir();
+    try {
+      await fsp.writeFile(path.join(dir, 'overview.md'), '# Shared Overview\nKeep it clean.\n');
+      await fsp.writeFile(path.join(dir, 'pr-1.md'), '## pr-1\nDo part 1.\n');
+      await fsp.writeFile(path.join(dir, 'pr-2.md'), '## pr-2\nDo part 2.\n');
+
+      const { overview, slices } = await loadPlanSlices(dir, ['pr-1', 'pr-2']);
+      assert.match(overview, /Keep it clean/);
+      assert.match(slices.get('pr-1').combined, /Keep it clean/);
+      assert.match(slices.get('pr-1').combined, /Do part 1/);
+      assert.doesNotMatch(slices.get('pr-1').combined, /Do part 2/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('throws when a PR section is missing', () => {
+    assert.throws(
+      () => extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nOnly pr-1\n', ['pr-1', 'pr-2']),
+      /missing ## <pr-id> sections for: pr-2/i,
+    );
+  });
+});
+
+describe('OPENCODE_CONFIG_CONTENT & CLI args generation', () => {
+  it('builds OpenCode v2 config with exa websearch, steps, denied question/.env, allowed .env.example/external_directory, and direct body/settings/headers model config', () => {
+    const config = buildOpenCodeConfig({
+      maxSteps: 55,
+      model: 'openrouter/anthropic/claude-sonnet-4',
+      modelOptionsEnv: JSON.stringify({
+        'openrouter/anthropic/claude-sonnet-4': {
+          body: { provider: { order: ['Anthropic'], allow_fallbacks: false } },
+          headers: { 'X-Title': 'pr-orchestrator' },
+          settings: { temperature: 0.2 },
+        },
+        'openrouter/z-ai/glm-5': {
+          provider: { order: ['Z.AI'] },
+        },
+      }),
+    });
+
+    assert.deepEqual(config.websearch, { provider: 'exa' });
+    assert.equal(config.agents.build.steps, 55);
+    assert.ok(
+      config.permissions.some((p) => p.action === 'question' && p.effect === 'deny'),
+      'global question deny missing',
+    );
+    assert.ok(
+      config.agents.build.permissions.some((p) => p.action === 'question' && p.effect === 'deny'),
+      'agents.build.permissions question deny missing',
+    );
+    assert.ok(
+      config.permissions.some((p) => p.action === 'external_directory' && p.effect === 'allow'),
+      'external_directory allow missing',
+    );
+
+    const envDenyIdx = config.permissions.findIndex(
+      (p) => p.action === 'read' && p.resource === '*.env.*' && p.effect === 'deny',
+    );
+    const envExampleAllowIdx = config.permissions.findIndex(
+      (p) => p.action === 'read' && p.resource === '*.env.example' && p.effect === 'allow',
+    );
+    assert.ok(envDenyIdx >= 0 && envExampleAllowIdx > envDenyIdx, '*.env.example allow must follow *.env.* deny');
+
+    // Explicit body/headers/settings live directly on models[modelId], never under .options
+    const sonnetModel = config.providers.openrouter.models['anthropic/claude-sonnet-4'];
+    assert.equal(sonnetModel.options, undefined);
+    assert.deepEqual(sonnetModel.body, { provider: { order: ['Anthropic'], allow_fallbacks: false } });
+    assert.deepEqual(sonnetModel.headers, { 'X-Title': 'pr-orchestrator' });
+    assert.deepEqual(sonnetModel.settings, { temperature: 0.2 });
+
+    // Bare objects without body/settings/headers are wrapped under body
+    const glmModel = config.providers.openrouter.models['z-ai/glm-5'];
+    assert.equal(glmModel.options, undefined);
+    assert.deepEqual(glmModel.body, { provider: { order: ['Z.AI'] } });
+  });
+
+  it('builds opencode run args with and without effort and avoids duplicate #effort', () => {
+    const withEffort = buildOpenCodeArgs({
+      slug: 'my-plan',
+      prId: 'pr-1',
+      model: 'openrouter/anthropic/claude-sonnet-4',
+      effort: 'high',
+      prompt: 'do work',
+    });
+    assert.deepEqual(withEffort, [
+      'run',
+      '--standalone',
+      '--print-logs',
+      '--archived',
+      '--title',
+      'my-plan pr-1',
+      '--model',
+      'openrouter/anthropic/claude-sonnet-4#high',
+      'do work',
+    ]);
+
+    const withoutEffort = buildOpenCodeArgs({
+      slug: 'my-plan',
+      prId: 'pr-2',
+      model: 'openrouter/anthropic/claude-sonnet-4',
+      effort: '',
+      prompt: 'do work',
+    });
+    assert.deepEqual(withoutEffort, [
+      'run',
+      '--standalone',
+      '--print-logs',
+      '--archived',
+      '--title',
+      'my-plan pr-2',
+      '--model',
+      'openrouter/anthropic/claude-sonnet-4',
+      'do work',
+    ]);
+
+    const alreadyHasEffort = buildOpenCodeArgs({
+      slug: 'my-plan',
+      prId: 'pr-3',
+      model: 'openrouter/anthropic/claude-sonnet-4#medium',
+      effort: 'high',
+      prompt: 'do work',
+    });
+    assert.equal(alreadyHasEffort[7], 'openrouter/anthropic/claude-sonnet-4#medium');
+  });
+});
+
+describe('Review verdict & debounce handling', () => {
+  it('marks PR done on APPROVE or authorized COMMENT, and ignores premature unrelated COMMENTED while workflowEnabled', () => {
+    const approved = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'APPROVED', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [],
+    });
+    assert.equal(approved.action, 'done');
+    assert.equal(approved.verdict, 'APPROVE');
+
+    // Unrelated human COMMENTED review while workflowEnabled & no completed run -> must NOT mark done
+    const prematureComment = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit: typo?', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [],
+      workflowEnabled: true,
+      sincePushMs: 5_000,
+    });
+    assert.equal(prematureComment.action, 'wait');
+
+    // Same COMMENTED review once review workflow completed with success -> done
+    const afterSuccess = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [{ headSha: 'abc1234', status: 'completed', conclusion: 'success' }],
+      workflowEnabled: true,
+    });
+    assert.equal(afterSuccess.action, 'done');
+    assert.equal(afterSuccess.verdict, 'COMMENT');
+
+    // Automated review marker/actor COMMENTED review -> done immediately
+    const automatedComment = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'github-actions[bot]' }, body: 'Review verdict: COMMENT', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [],
+      workflowEnabled: true,
+    });
+    assert.equal(automatedComment.action, 'done');
+    assert.equal(automatedComment.verdict, 'COMMENT');
+  });
+
+  it('parses multi-page --paginate --slurp JSON and builds --ref workflow dispatch args', () => {
+    const slurped = JSON.stringify([
+      [{ id: 1, state: 'COMMENTED' }, { id: 2, state: 'CHANGES_REQUESTED' }],
+      [{ id: 3, state: 'APPROVED' }],
+    ]);
+    assert.deepEqual(
+      parseSlurpedJsonArray(slurped).map((r) => r.id),
+      [1, 2, 3],
+    );
+    assert.deepEqual(parseSlurpedJsonArray(''), []);
+
+    assert.deepEqual(
+      buildWorkflowDispatchArgs('on-demand-pr-review.yml', 'feat/auth-1', 42),
+      ['workflow', 'run', 'on-demand-pr-review.yml', '--ref', 'feat/auth-1', '-f', 'pr_number=42'],
+    );
+  });
+
+  it('formats inline review comments with path:line into blocking review feedback', () => {
+    const feedback = formatBlockingReviewFeedback(
+      [{ id: 99, state: 'CHANGES_REQUESTED', body: 'Please fix null handling', user: { login: 'reviewer-bot' } }],
+      new Map([[99, [{ path: 'src/auth.js', line: 42, body: 'Guard against undefined token' }]]]),
+    );
+    assert.match(feedback, /Please fix null handling/);
+    assert.match(feedback, /`src\/auth\.js:42`: Guard against undefined token/);
+  });
+
+  it('returns request_changes on CHANGES_REQUESTED unless superseded by newer APPROVED from same reviewer', () => {
+    const blocked = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [
+        { commit_id: 'abc1234', state: 'CHANGES_REQUESTED', body: 'Fix null check', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+      ],
+    });
+    assert.equal(blocked.action, 'request_changes');
+    assert.equal(blocked.blockingReviews.length, 1);
+
+    const superseded = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [
+        { commit_id: 'abc1234', state: 'CHANGES_REQUESTED', body: 'Fix null check', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+        { commit_id: 'abc1234', state: 'APPROVED', body: 'LGTM', user: { login: 'bot' }, submitted_at: '2026-01-01T00:02:00Z' },
+      ],
+    });
+    assert.equal(superseded.action, 'done');
+    assert.equal(superseded.verdict, 'APPROVE');
+  });
+
+  it('triggers manual workflow dispatch once when debounced/skipped or absent after grace period', () => {
+    const skipped = evaluateReviewState({
+      headSha: 'sha-new',
+      reviews: [],
+      workflowRuns: [{ headSha: 'sha-new', status: 'completed', conclusion: 'skipped' }],
+      triggeredReviewSha: null,
+    });
+    assert.equal(skipped.action, 'trigger_workflow');
+
+    // Already triggered once for this SHA -> wait instead of re-triggering
+    const alreadyTriggered = evaluateReviewState({
+      headSha: 'sha-new',
+      reviews: [],
+      workflowRuns: [{ headSha: 'sha-new', status: 'completed', conclusion: 'skipped' }],
+      triggeredReviewSha: 'sha-new',
+    });
+    assert.equal(alreadyTriggered.action, 'wait');
+
+    // No workflow runs after grace period -> trigger once
+    const missingRun = evaluateReviewState({
+      headSha: 'sha-new',
+      reviews: [],
+      workflowRuns: [],
+      triggeredReviewSha: null,
+      sincePushMs: 30_000,
+      debounceGraceMs: 20_000,
+    });
+    assert.equal(missingRun.action, 'trigger_workflow');
+  });
+
+  it('waits while a review workflow is active and blocks on failed workflow', () => {
+    const running = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [],
+      workflowRuns: [{ headSha: 'sha-1', status: 'in_progress', databaseId: 99 }],
+    });
+    assert.equal(running.action, 'wait');
+
+    const failed = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [],
+      workflowRuns: [{ headSha: 'sha-1', status: 'completed', conclusion: 'failure' }],
+    });
+    assert.equal(failed.action, 'blocked');
+  });
+
+  it('supports repos without a review workflow (workflowEnabled=false) without triggering dispatch', async () => {
+    const waiting = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [],
+      workflowRuns: [],
+      workflowEnabled: false,
+      sincePushMs: 60_000,
+    });
+    assert.equal(waiting.action, 'wait');
+
+    const approved = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [{ commit_id: 'sha-1', state: 'APPROVED', user: { login: 'human' }, submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [],
+      workflowEnabled: false,
+    });
+    assert.equal(approved.action, 'done');
+
+    const dir = await makeTempDir();
+    try {
+      assert.equal(resolveReviewWorkflow(dir, 'on-demand-pr-review.yml').enabled, false);
+      assert.equal(resolveReviewWorkflow(dir, 'none').enabled, false);
+
+      const wfDir = path.join(dir, '.github', 'workflows');
+      await fsp.mkdir(wfDir, { recursive: true });
+      await fsp.writeFile(path.join(wfDir, 'on-demand-pr-review.yml'), 'name: review\n');
+      assert.equal(resolveReviewWorkflow(dir, 'on-demand-pr-review.yml').enabled, true);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('End-to-end orchestrator scheduling, review-fix loop, and failure isolation', () => {
+  it('runs parallel waves, handles REQUEST_CHANGES -> fresh fix -> APPROVE, unlocks dependents, and isolates blocked branches', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([
+        { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+        { id: 'pr-2', branch: 'feat/2', dependsOn: [] },
+        { id: 'pr-3', branch: 'feat/3', dependsOn: ['pr-1'] },
+      ]);
+
+      const { slices } = extractPlanSectionsFromMarkdown(
+        '# Overview\nShared.\n\n## pr-1\nFirst.\n\n## pr-2\nSecond.\n\n## pr-3\nThird.\n',
+        ['pr-1', 'pr-2', 'pr-3'],
+      );
+
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'e2e', repo: 'demo' }),
+      );
+
+      const shaByBranch = new Map();
+      const workerCalls = [];
+      const dispatchedBranches = [];
+
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'e2e',
+          concurrency: 2,
+          maxReviewRounds: 1,
+          pollIntervalSec: 0.01,
+          maxSteps: 10,
+          timeoutSec: 30,
+          workflow: 'on-demand-pr-review.yml',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async ({ pr }) => ({
+            worktreePath: path.join(dir, 'wt', pr.id),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prId, prompt }) => {
+            workerCalls.push({ prId, isFix: prompt.includes('Blocking Review Feedback'), prompt });
+            if (prId === 'pr-2') {
+              // Simulate non-zero exit on pr-2; pr-1 and pr-3 must still complete!
+              return { code: 1, signal: null, timedOut: false, error: 'simulated failure' };
+            }
+            const branch = dag.find((p) => p.id === prId).branch;
+            const prev = shaByBranch.get(branch);
+            shaByBranch.set(branch, prev ? `${prId}-sha-2` : `${prId}-sha-1`);
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async (_root, branch) => {
+            const prIdx = dag.findIndex((p) => p.branch === branch);
+            return { number: 100 + prIdx, headRefOid: shaByBranch.get(branch) };
+          },
+          fetchPrReviews: async (_root, prNumber) => {
+            if (prNumber === 100) {
+              const sha = shaByBranch.get('feat/1');
+              if (sha === 'pr-1-sha-1') {
+                return [
+                  {
+                    id: 501,
+                    commit_id: 'pr-1-sha-1',
+                    state: 'CHANGES_REQUESTED',
+                    body: 'Add error handling',
+                    user: { login: 'reviewer-bot' },
+                    submitted_at: '2026-01-01T00:01:00Z',
+                  },
+                ];
+              }
+              // After fix push, first poll has skipped run (debounce), then approved after trigger
+              if (dispatchedBranches.length === 0) {
+                return [];
+              }
+              return [
+                {
+                  id: 502,
+                  commit_id: 'pr-1-sha-2',
+                  state: 'APPROVED',
+                  body: 'Looks good',
+                  user: { login: 'reviewer-bot' },
+                  submitted_at: '2026-01-01T00:05:00Z',
+                },
+              ];
+            }
+            if (prNumber === 102) {
+              return [
+                {
+                  id: 503,
+                  commit_id: 'pr-3-sha-1',
+                  state: 'APPROVED',
+                  body: 'Clean',
+                  user: { login: 'reviewer-bot' },
+                  submitted_at: '2026-01-01T00:10:00Z',
+                },
+              ];
+            }
+            return [];
+          },
+          fetchPrReviewComments: async (_root, _prNumber, reviewId) => {
+            if (reviewId === 501) {
+              return [{ path: 'src/index.js', line: 17, body: 'Handle rejected promise' }];
+            }
+            return [];
+          },
+          fetchWorkflowRuns: async (_root, _wf, branch) => {
+            if (branch === 'feat/1' && shaByBranch.get('feat/1') === 'pr-1-sha-2' && dispatchedBranches.length === 0) {
+              return [{ headSha: 'pr-1-sha-2', status: 'completed', conclusion: 'skipped' }];
+            }
+            return [];
+          },
+          triggerReviewWorkflow: async (_root, _wf, _prNumber, branch) => {
+            dispatchedBranches.push(branch);
+          },
+          fetchPrDiff: async () => 'diff --git a/a.js b/a.js\n+console.log(1)\n',
+        },
+      });
+
+      assert.equal(state.prs['pr-1'].status, 'done');
+      assert.equal(state.prs['pr-1'].reviewRounds, 1);
+      assert.equal(state.prs['pr-2'].status, 'blocked');
+      assert.equal(state.prs['pr-3'].status, 'done');
+      assert.deepEqual(dispatchedBranches, ['feat/1']);
+
+      // Verify pr-1 had an implement call and a fresh fix call with inline comments, and pr-3 received pr-1's note path
+      const pr1Calls = workerCalls.filter((c) => c.prId === 'pr-1');
+      assert.equal(pr1Calls.length, 2);
+      assert.equal(pr1Calls[0].isFix, false);
+      assert.equal(pr1Calls[1].isFix, true);
+      assert.match(pr1Calls[1].prompt, /Add error handling/);
+      assert.match(pr1Calls[1].prompt, /`src\/index\.js:17`: Handle rejected promise/);
+
+      const pr3Call = workerCalls.find((c) => c.prId === 'pr-3');
+      assert.match(pr3Call.prompt, /notes\/pr-1\.md/);
+      assert.doesNotMatch(pr3Call.prompt, /state\.json/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('transitions directly to reviewing on resume when existing worktree already has an open PR with commits ahead', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'resume-pr', repo: 'demo' });
+      initial.prs['pr-1'].worktreePath = path.join(dir, 'wt', 'pr-1');
+      await stateStore.saveInitial(initial);
+
+      let workerInvocations = 0;
+
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'resume-pr',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 10,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: true,
+          }),
+          hasCommitsAhead: async () => true,
+          runOpenCodeWorker: async () => {
+            workerInvocations += 1;
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          fetchPrInfo: async () => ({ number: 88, headRefOid: 'existing-sha-1' }),
+          fetchPrReviews: async () => [
+            {
+              id: 700,
+              commit_id: 'existing-sha-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+        },
+      });
+
+      assert.equal(workerInvocations, 0, 'should skip re-running implementation worker');
+      assert.equal(state.prs['pr-1'].status, 'done');
+      assert.equal(state.prs['pr-1'].prNumber, 88);
+      assert.equal(state.prs['pr-1'].headSha, 'existing-sha-1');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks PR blocked when maxReviewRounds is exhausted without looping infinitely', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'max-rounds', repo: 'demo' }),
+      );
+
+      let commitCount = 0;
+      let fixCalls = 0;
+
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'max-rounds',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 10,
+          timeoutSec: 30,
+          workflow: 'on-demand-pr-review.yml',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+          }),
+          runOpenCodeWorker: async ({ prompt }) => {
+            commitCount += 1;
+            if (prompt.includes('Blocking Review Feedback')) {
+              fixCalls += 1;
+            }
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 77, headRefOid: `sha-${commitCount}` }),
+          fetchPrReviews: async () => [
+            {
+              commit_id: `sha-${commitCount}`,
+              state: 'CHANGES_REQUESTED',
+              body: 'Still broken',
+              user: { login: 'bot' },
+              submitted_at: '2026-01-01T00:01:00Z',
+            },
+          ],
+          fetchWorkflowRuns: async () => [],
+          fetchPrDiff: async () => '+fix\n',
+        },
+      });
+
+      assert.equal(fixCalls, 2);
+      assert.equal(state.prs['pr-1'].status, 'blocked');
+      assert.equal(state.prs['pr-1'].reviewRounds, 2);
+      assert.match(state.prs['pr-1'].lastError, /Exhausted max review rounds/i);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('CLI --dry-run and --status smoke tests', () => {
+  it('validates example DAG and prints waves & prompts with --dry-run without side effects', async () => {
+    const dir = await makeTempDir();
+    try {
+      const planPath = path.join(dir, 'plan.md');
+      await fsp.writeFile(
+        planPath,
+        [
+          '# Auth Overhaul',
+          'Shared overview.',
+          '',
+          '## pr-1-schema',
+          'Schema work.',
+          '',
+          '## pr-2-token-utils',
+          'Token work.',
+          '',
+          '## pr-3-middleware',
+          'Middleware work.',
+          '',
+          '## pr-4-endpoints',
+          'Endpoints work.',
+        ].join('\n'),
+      );
+
+      const stateRoot = path.join(dir, 'state-root');
+      const { stdout } = await execFileAsync(process.execPath, [
+        SCRIPT_PATH,
+        '--slug',
+        'auth-overhaul',
+        '--plan',
+        planPath,
+        '--dag',
+        EXAMPLE_DAG_PATH,
+        '--state-root',
+        stateRoot,
+        '--dry-run',
+      ]);
+
+      assert.match(stdout, /DRY RUN: auth-overhaul/);
+      assert.match(stdout, /Wave 1: pr-1-schema.*pr-2-token-utils/);
+      assert.match(stdout, /Wave 2: pr-3-middleware/);
+      assert.match(stdout, /Wave 3: pr-4-endpoints/);
+      assert.equal(fs.existsSync(stateRoot), false, '--dry-run must not create state directory');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prints status table from state.json with --status', async () => {
+    const dir = await makeTempDir();
+    try {
+      const stateRoot = path.join(dir, 'state-root');
+      const repoDir = path.join(dir, 'my-repo');
+      await fsp.mkdir(repoDir, { recursive: true });
+      const statePath = path.join(stateRoot, 'my-repo', 'demo-slug', 'state.json');
+      const store = new StateStore(statePath);
+      await store.saveInitial({
+        version: 1,
+        slug: 'demo-slug',
+        repo: 'my-repo',
+        prs: {
+          'pr-1': { id: 'pr-1', status: 'done', prNumber: 42, reviewRounds: 1, branch: 'feat/1', headSha: 'abcdef123456', lastError: null },
+        },
+      });
+
+      const { stdout } = await execFileAsync(process.execPath, [
+        SCRIPT_PATH,
+        '--slug',
+        'demo-slug',
+        '--repo',
+        repoDir,
+        '--state-root',
+        stateRoot,
+        '--status',
+      ]);
+
+      assert.match(stdout, /Slug: demo-slug/);
+      assert.match(stdout, /pr-1\s+done\s+#42\s+1\s+feat\/1\s+abcdef1/);
+      assert.match(formatStatusTable(store.getSnapshot()), /done=1/);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses CLI flags and validates required arguments', () => {
+    const parsed = parseCliArgs([
+      '--slug',
+      'plan-1',
+      '--plan',
+      './plan.md',
+      '--dag',
+      './dag.json',
+      '--concurrency',
+      '4',
+      '--max-review-rounds',
+      '5',
+    ]);
+    assert.equal(parsed.slug, 'plan-1');
+    assert.equal(parsed.concurrency, 4);
+    assert.equal(parsed.maxReviewRounds, 5);
+
+    assert.throws(() => parseCliArgs(['--slug', '../escape', '--status']), /Invalid --slug/i);
+    assert.throws(() => parseCliArgs(['--slug', 'ok']), /Missing required flag: --plan/i);
+  });
+
+  it('builds minimal implement and fix prompts without state.json', () => {
+    const implPrompt = buildImplementPrompt({
+      pr: { id: 'pr-2', branch: 'feat/2', dependsOn: ['pr-1'] },
+      planSlice: { combined: '# Plan\n\n## pr-2\nDo X.' },
+      depNotePaths: ['/state/notes/pr-1.md'],
+      ownNotePath: '/state/notes/pr-2.md',
+      baseBranch: 'feat/1',
+    });
+    assert.match(implPrompt, /\/state\/notes\/pr-1\.md/);
+    assert.match(implPrompt, /\/state\/notes\/pr-2\.md/);
+    assert.doesNotMatch(implPrompt, /state\.json/);
+
+    const fixPrompt = buildFixPrompt({
+      pr: { id: 'pr-2', branch: 'feat/2' },
+      prNumber: 7,
+      reviewBody: 'Please fix edge case',
+      prDiff: '+const x = 1;',
+      ownNotePath: '/state/notes/pr-2.md',
+      round: 1,
+      maxRounds: 3,
+    });
+    assert.match(fixPrompt, /PR #7/);
+    assert.match(fixPrompt, /Please fix edge case/);
+    assert.match(fixPrompt, /\+const x = 1;/);
+  });
+});
