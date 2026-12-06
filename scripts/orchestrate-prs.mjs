@@ -40,6 +40,10 @@
  *   --effort <level>           Default reasoning effort when a DAG entry omits `effort`
  *   --workflow <file|none>     Review workflow filename (default: on-demand-pr-review.yml;
  *                              auto-disabled if absent in target repo, or pass "none")
+ *   --keep-draft               Keep PRs as draft (skip automatic `gh pr ready` before review polling;
+ *                              also waives the non-draft gate for `ready_to_merge`)
+ *   --until <state>            Completion target per PR: `ready_to_merge` (default) or `merged`
+ *   --wait-ci / --no-wait-ci   Gate `ready_to_merge` on required CI checks (default: wait)
  *   --state-root <path>        Override ~/.local/state/pr-orchestrator
  *   --worktree-root <path>     Override ~/worktrees
  *
@@ -57,6 +61,13 @@
  *     state.json                 Exclusive orchestrator state (atomic writes)
  *     notes/<pr-id>.md           Per-PR handoff note (written only by <pr-id>)
  *     logs/<pr-id>.log           Per-PR OpenCode output log
+ *
+ * Lifecycle states per PR:
+ *   pending -> implementing -> pr_opened -> awaiting_review -> ready_to_merge (-> merged)
+ *   awaiting_review -> fixing -> awaiting_review (up to --max-review-rounds)
+ *   any active state -> blocked (on unrecoverable failure; --retry-blocked resets to pending)
+ * Single-dependency PRs unlock once the parent reaches ready_to_merge (or merged);
+ * multi-dependency PRs unlock only once all parents are merged.
  */
 
 import { spawn, execFile } from 'node:child_process';
@@ -76,6 +87,8 @@ const DEFAULT_POLL_INTERVAL_SEC = 60;
 const DEFAULT_MAX_STEPS = 0;
 const DEFAULT_MAX_FIX_STEPS = 0;
 const DEFAULT_TIMEOUT_SEC = 1800;
+const DEFAULT_UNTIL = 'ready_to_merge';
+const VALID_UNTIL = new Set(['ready_to_merge', 'merged']);
 const DEFAULT_WORKFLOW = 'on-demand-pr-review.yml';
 const DEFAULT_DEBOUNCE_GRACE_MS = 20_000;
 const MAX_DIFF_CHARS = 120_000;
@@ -169,6 +182,9 @@ export function printUsage(stream = process.stdout) {
       '  --model <provider/model>   Default model when DAG node omits model',
       '  --effort <level>           Default effort when DAG node omits effort',
       `  --workflow <file>          Review workflow filename (default: ${DEFAULT_WORKFLOW})`,
+      '  --keep-draft               Keep PRs as draft (skip automatic `gh pr ready`; waives non-draft gate)',
+      `  --until <state>            Completion target per PR: ready_to_merge or merged (default: ${DEFAULT_UNTIL})`,
+      '  --wait-ci                  Gate ready_to_merge on required CI checks (default: true; pass --no-wait-ci to skip)',
       '  --state-root <path>        Override ~/.local/state/pr-orchestrator',
       '  --worktree-root <path>     Override ~/worktrees',
       '  -h, --help                 Show this help message',
@@ -200,6 +216,10 @@ export function parseCliArgs(argv) {
       'dry-run': { type: 'boolean', default: false },
       status: { type: 'boolean', default: false },
       'retry-blocked': { type: 'boolean', default: false },
+      'keep-draft': { type: 'boolean', default: false },
+      until: { type: 'string', default: DEFAULT_UNTIL },
+      'wait-ci': { type: 'boolean', default: true },
+      'no-wait-ci': { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
@@ -213,6 +233,11 @@ export function parseCliArgs(argv) {
     values['max-fix-steps'] === undefined
       ? maxSteps
       : parseNonNegativeInt(values['max-fix-steps'], '--max-fix-steps');
+
+  const until = String(values.until || DEFAULT_UNTIL).trim();
+  if (!VALID_UNTIL.has(until)) {
+    throw new Error(`Invalid --until "${values.until}": must be one of ${[...VALID_UNTIL].join(', ')}`);
+  }
 
   const opts = {
     help: values.help,
@@ -234,6 +259,9 @@ export function parseCliArgs(argv) {
     dryRun: values['dry-run'],
     status: values.status,
     retryBlocked: values['retry-blocked'],
+    keepDraft: values['keep-draft'],
+    until,
+    waitCi: values['no-wait-ci'] ? false : values['wait-ci'] !== false,
   };
 
   if (opts.help) {
@@ -392,13 +420,27 @@ export function computeExecutionWaves(dag) {
   return waves;
 }
 
+export function reachesUntil(status, until = DEFAULT_UNTIL) {
+  if (until === 'merged') {
+    return status === 'merged';
+  }
+  return status === 'ready_to_merge' || status === 'merged';
+}
+
+function isDepSatisfiedForUnlock(depStatus, depCount) {
+  if (depCount <= 1) {
+    return depStatus === 'ready_to_merge' || depStatus === 'merged';
+  }
+  return depStatus === 'merged';
+}
+
 export function getReadyPrs(dag, prsState) {
   return dag.filter((pr) => {
     const st = prsState[pr.id];
     if (!st || st.status !== 'pending') {
       return false;
     }
-    return pr.dependsOn.every((depId) => prsState[depId]?.status === 'done');
+    return pr.dependsOn.every((depId) => isDepSatisfiedForUnlock(prsState[depId]?.status, pr.dependsOn.length));
   });
 }
 
@@ -770,13 +812,34 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     existing.dependsOn = [...pr.dependsOn];
     existing.base = pr.base || null;
 
+    // Backwards-compatible resume: map legacy state names to the new lifecycle.
     if (existing.status === 'running') {
       existing.status = 'pending';
       existing.lastError = 'Resumed after interrupted implementation run';
       existing.updatedAt = now;
+    } else if (existing.status === 'reviewing') {
+      existing.status = 'awaiting_review';
+      existing.lastError = 'Resumed after interrupted review polling; re-checking PR review state';
+      existing.updatedAt = now;
+    } else if (existing.status === 'done') {
+      existing.status = 'ready_to_merge';
+      existing.updatedAt = now;
+    } else if (existing.status === 'implementing') {
+      existing.status = 'pending';
+      existing.lastError = 'Resumed after interrupted implementation run';
+      existing.updatedAt = now;
+    } else if (existing.status === 'pr_opened') {
+      if (existing.prNumber) {
+        existing.status = 'awaiting_review';
+        existing.lastError = 'Resumed after interruption in pr_opened; re-checking draft/review state';
+      } else {
+        existing.status = 'pending';
+        existing.lastError = 'Resumed after interrupted implementation run';
+      }
+      existing.updatedAt = now;
     } else if (existing.status === 'fixing') {
       if (existing.prNumber && existing.headSha) {
-        existing.status = 'reviewing';
+        existing.status = 'awaiting_review';
         existing.lastError = 'Resumed after interrupted fix run; re-checking PR review state';
       } else {
         existing.status = 'pending';
@@ -986,7 +1049,7 @@ export function buildImplementPrompt({
     '1. Implement the changes described in the plan above inside this git worktree.',
     '2. Run the relevant build/lint/test commands and fix any failures before committing.',
     `3. Commit all changes cleanly on branch "${pr.branch}" and push to origin (\`git push -u origin ${pr.branch}\`).`,
-    `4. Open or update the GitHub pull request targeting "${baseBranch}" using \`gh pr create\` (or \`gh pr edit\` if a PR already exists for this branch).`,
+    `4. Open or update the GitHub pull request targeting "${baseBranch}" using \`gh pr create\` (or \`gh pr edit\` if a PR already exists for this branch) as ready for review (NOT draft — never use \`--draft\`). The orchestrator runs \`gh pr ready\` as a deterministic fallback, but the PR you leave behind must already be ready for review so the review workflow fires.`,
     `5. Write a concise (<15 lines) contract/handoff summary for downstream PRs to: ${ownNotePath}`,
     '   - Include only exported interfaces, file paths, schema/API contracts, or follow-up caveats downstream PRs need.',
     '   - Do NOT create or modify any files outside this worktree except that single handoff note.',
@@ -1507,7 +1570,7 @@ async function runOpenCodeWorker({
 async function fetchPrInfo(repoRoot, branch) {
   const res = await runCmd(
     'gh',
-    ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url,headRefOid', '--limit', '1'],
+    ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url,headRefOid,isDraft,state', '--limit', '1'],
     { cwd: repoRoot },
   );
   if (res.code !== 0) {
@@ -1515,6 +1578,92 @@ async function fetchPrInfo(repoRoot, branch) {
   }
   const list = JSON.parse(res.stdout || '[]');
   return Array.isArray(list) && list.length > 0 ? list[0] : null;
+}
+
+export async function markPrReady(repoRoot, prNumber) {
+  const res = await runCmd('gh', ['pr', 'ready', String(prNumber)], { cwd: repoRoot });
+  if (res.code !== 0) {
+    throw new Error(`gh pr ready ${prNumber} failed: ${res.stderr.trim()}`);
+  }
+}
+
+export async function fetchPrMergeState(repoRoot, prNumber) {
+  const res = await runCmd('gh', ['pr', 'view', String(prNumber), '--json', 'state'], {
+    cwd: repoRoot,
+  });
+  if (res.code !== 0) {
+    throw new Error(`gh pr view ${prNumber} failed: ${res.stderr.trim()}`);
+  }
+  const parsed = JSON.parse(res.stdout || '{}');
+  return String(parsed.state || '').toUpperCase() || null;
+}
+
+export async function fetchPrChecks(repoRoot, prNumber) {
+  const res = await runCmd(
+    'gh',
+    ['pr', 'checks', String(prNumber), '--json', 'bucket,name,state'],
+    { cwd: repoRoot },
+  );
+  if (res.code !== 0) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(res.stdout || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+const CI_FAIL_STATES = new Set([
+  'fail', 'failed', 'failure', 'error', 'timed_out', 'timedout', 'cancelled',
+  'canceled', 'action_required', 'stale',
+]);
+const CI_PENDING_STATES = new Set([
+  'pending', 'queued', 'in_progress', 'inprogress', 'waiting', 'requested', 'expected', 'running',
+]);
+
+export function evaluateCiChecks(checks) {
+  if (!checks || checks.length === 0) {
+    return { passing: true, pending: false, failing: [], reason: 'no required checks reported' };
+  }
+  const failing = [];
+  let pending = false;
+  for (const c of checks) {
+    const bucket = String(c.bucket || '').toLowerCase();
+    const state = String(c.state || c.status || '').toLowerCase();
+    const conclusion = String(c.conclusion || '').toLowerCase();
+    const name = c.name || 'unknown check';
+    if (bucket === 'fail' || CI_FAIL_STATES.has(state) || CI_FAIL_STATES.has(conclusion)) {
+      failing.push({ name, state: c.state || c.status || c.conclusion || 'failed' });
+    } else if (bucket === 'pending' || CI_PENDING_STATES.has(state) || CI_PENDING_STATES.has(conclusion)) {
+      pending = true;
+    }
+  }
+  if (failing.length > 0) {
+    return {
+      passing: false,
+      pending,
+      failing,
+      reason: `failing checks: ${failing.map((f) => `${f.name} (${f.state})`).join(', ')}`,
+    };
+  }
+  if (pending) {
+    return { passing: false, pending: true, failing: [], reason: 'required checks still pending' };
+  }
+  return { passing: true, pending: false, failing: [], reason: 'all required checks passed' };
+}
+
+export function formatCiFailureFeedback(prNumber, ci) {
+  const lines = [`CI checks are failing for PR #${prNumber}:`];
+  for (const f of ci.failing) {
+    lines.push(`- ${f.name}: ${f.state}`);
+  }
+  if (ci.pending) {
+    lines.push('- (other checks still pending)');
+  }
+  lines.push('Fix the failures above and push a new commit.');
+  return lines.join('\n');
 }
 
 export function parseSlurpedJsonArray(stdout) {
@@ -1672,7 +1821,7 @@ function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }
     `Repo:          ${repoInfo.root} (${repoInfo.name})`,
     `State dir:     ${stateDir}`,
     `Worktree root: ${opts.worktreeRoot}`,
-    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} timeoutSec=${opts.timeoutSec} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} timeoutSec=${opts.timeoutSec} until=${opts.until} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
     '',
     'Execution Waves:',
   ];
@@ -1775,6 +1924,9 @@ export async function runOrchestrator({
   const dispatchWorkflow = deps.triggerReviewWorkflow || triggerReviewWorkflow;
   const getPrDiff = deps.fetchPrDiff || fetchPrDiff;
   const checkConflicts = deps.hasWorktreeConflicts || hasWorktreeConflicts;
+  const markReady = deps.markPrReady || markPrReady;
+  const getPrMergeState = deps.fetchPrMergeState || fetchPrMergeState;
+  const getPrChecks = deps.fetchPrChecks || fetchPrChecks;
   const hasCommitsAhead =
     deps.hasCommitsAhead ||
     (async (wtPath, baseRef) => {
@@ -1805,6 +1957,47 @@ export async function runOrchestrator({
     });
   }
 
+  // pr_opened -> awaiting_review: mark drafts ready via `gh pr ready`, refresh
+  // headSha, and enter awaiting_review. Returns the refreshed headSha, or null
+  // when shutting down. Throws on failure (caller marks the PR blocked).
+  async function promotePrOpenedToAwaitingReview(pr, worktreePath) {
+    const snap = stateStore.getSnapshot().prs[pr.id];
+    const prNumber = snap?.prNumber;
+    if (!prNumber) {
+      throw new Error(`Cannot promote "${pr.id}" to awaiting_review without a PR number`);
+    }
+    let headSha = snap?.headSha || null;
+    const freshInfo = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
+    if (freshInfo?.headRefOid) {
+      headSha = freshInfo.headRefOid;
+    }
+    const isDraft = freshInfo ? Boolean(freshInfo.isDraft) : null;
+    if (isDraft && !opts.keepDraft) {
+      log('info', pr.id, `Marking draft PR #${prNumber} ready for review`);
+      await markReady(repoInfo.root, prNumber);
+      const refreshed = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
+      if (refreshed?.headRefOid) {
+        headSha = refreshed.headRefOid;
+      }
+    }
+    if (!headSha) {
+      headSha = await getWorktreeHead(worktreePath);
+    }
+    if (shuttingDown) {
+      return null;
+    }
+    await stateStore.update((s) => {
+      const p = s.prs[pr.id];
+      p.status = 'awaiting_review';
+      p.prNumber = prNumber;
+      p.headSha = headSha;
+      p.triggeredReviewSha = null;
+      p.lastError = null;
+      p.updatedAt = new Date().toISOString();
+    });
+    return headSha;
+  }
+
   async function runImplementFlow(pr) {
     const ownNotePath = path.join(notesDir, `${pr.id}.md`);
     const logPath = path.join(logsDir, `${pr.id}.log`);
@@ -1828,14 +2021,9 @@ export async function runOrchestrator({
         const existingPr = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
         if (existingPr && existingPr.number && (await hasCommitsAhead(worktreePath, baseRef))) {
           const headSha = existingPr.headRefOid || (await getWorktreeHead(worktreePath));
-          log(
-            'info',
-            pr.id,
-            `Found existing open PR #${existingPr.number} at ${headSha.slice(0, 7)}; resuming directly in reviewing state`,
-          );
           await stateStore.update((s) => {
             const p = s.prs[pr.id];
-            p.status = 'reviewing';
+            p.status = 'pr_opened';
             p.worktreePath = worktreePath;
             p.prNumber = existingPr.number;
             p.headSha = headSha;
@@ -1844,13 +2032,22 @@ export async function runOrchestrator({
             p.startedAt = p.startedAt || new Date().toISOString();
             p.updatedAt = new Date().toISOString();
           });
+          const refreshedSha = await promotePrOpenedToAwaitingReview(pr, worktreePath);
+          if (!refreshedSha) {
+            return;
+          }
+          log(
+            'info',
+            pr.id,
+            `Found existing open PR #${existingPr.number} at ${refreshedSha.slice(0, 7)}; resuming directly in awaiting_review state`,
+          );
           return;
         }
       }
 
       await stateStore.update((s) => {
         const p = s.prs[pr.id];
-        p.status = 'running';
+        p.status = 'implementing';
         p.worktreePath = worktreePath;
         p.startedAt = p.startedAt || new Date().toISOString();
         p.updatedAt = new Date().toISOString();
@@ -1910,17 +2107,21 @@ export async function runOrchestrator({
         return;
       }
 
-      const headSha = prInfo.headRefOid || (await getWorktreeHead(worktreePath));
-      log('info', pr.id, `PR #${prInfo.number} ready for review at ${headSha.slice(0, 7)}`);
+      // implementing -> pr_opened: worker exited 0 and the PR exists.
       await stateStore.update((s) => {
         const p = s.prs[pr.id];
-        p.status = 'reviewing';
+        p.status = 'pr_opened';
         p.prNumber = prInfo.number;
-        p.headSha = headSha;
+        p.headSha = prInfo.headRefOid || p.headSha || null;
         p.triggeredReviewSha = null;
         p.lastError = null;
         p.updatedAt = new Date().toISOString();
       });
+      const headSha = await promotePrOpenedToAwaitingReview(pr, worktreePath);
+      if (!headSha) {
+        return;
+      }
+      log('info', pr.id, `PR #${prInfo.number} awaiting review at ${headSha.slice(0, 7)}`);
     } catch (err) {
       if (!shuttingDown) {
         await markBlocked(pr.id, err.message || String(err));
@@ -2035,7 +2236,7 @@ export async function runOrchestrator({
       log('info', pr.id, `Fix round ${nextRound} pushed ${newSha.slice(0, 7)}; resuming review polling`);
       await stateStore.update((s) => {
         const p = s.prs[pr.id];
-        p.status = 'reviewing';
+        p.status = 'awaiting_review';
         p.headSha = newSha;
         p.triggeredReviewSha = null;
         p.updatedAt = new Date().toISOString();
@@ -2056,22 +2257,73 @@ export async function runOrchestrator({
     log('info', 'orchestrator', `Review workflow polling skipped: ${workflowConfig.reason}`);
   }
 
-  async function pollReviewingPrs() {
+  function startFixFlow(pr, blockingReviews) {
+    const st = stateStore.getSnapshot().prs[pr.id];
+    if ((st?.reviewRounds || 0) >= opts.maxReviewRounds) {
+      return markBlocked(
+        pr.id,
+        `Exhausted max review rounds (${opts.maxReviewRounds}) on PR #${st?.prNumber}`,
+      );
+    }
+    if (activeWorkers.size >= opts.concurrency) {
+      return Promise.resolve();
+    }
+    const promise = runFixFlow(pr, blockingReviews).finally(() => {
+      activeWorkers.delete(pr.id);
+    });
+    activeWorkers.set(pr.id, promise);
+    return promise;
+  }
+
+  async function pollAwaitingReviewPrs() {
     const snap = stateStore.getSnapshot();
-    const reviewing = dag.filter(
-      (pr) => snap.prs[pr.id]?.status === 'reviewing' && !activeWorkers.has(pr.id),
+    const awaiting = dag.filter(
+      (pr) => snap.prs[pr.id]?.status === 'awaiting_review' && !activeWorkers.has(pr.id),
     );
 
-    for (const pr of reviewing) {
+    for (const pr of awaiting) {
       if (shuttingDown) {
         return;
       }
       const st = stateStore.getSnapshot().prs[pr.id];
-      if (!st || st.status !== 'reviewing' || !st.prNumber) {
+      if (!st || st.status !== 'awaiting_review' || !st.prNumber) {
         continue;
       }
 
       try {
+        // An `awaiting_review` PR that is somehow still a draft cannot trigger
+        // review workflows — mark it ready first so `ready_for_review` fires.
+        let freshIsDraft = null;
+        try {
+          const freshInfo = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
+          if (freshInfo) {
+            freshIsDraft = Boolean(freshInfo.isDraft);
+            if (freshInfo.headRefOid && freshInfo.headRefOid !== st.headSha) {
+              await stateStore.update((s) => {
+                const p = s.prs[pr.id];
+                p.headSha = freshInfo.headRefOid;
+                p.triggeredReviewSha = null;
+                p.updatedAt = new Date().toISOString();
+              });
+            }
+          }
+          if (freshIsDraft && !opts.keepDraft) {
+            log('info', pr.id, `Marking draft PR #${st.prNumber} ready for review`);
+            await markReady(repoInfo.root, st.prNumber);
+            freshIsDraft = false;
+            const refreshed = await getPrInfo(repoInfo.root, pr.branch).catch(() => null);
+            if (refreshed?.headRefOid) {
+              await stateStore.update((s) => {
+                const p = s.prs[pr.id];
+                p.headSha = refreshed.headRefOid;
+                p.triggeredReviewSha = null;
+                p.updatedAt = new Date().toISOString();
+              });
+            }
+          }
+        } catch (err) {
+          log('warn', pr.id, `Could not mark draft PR ready (will retry next cycle): ${err.message}`);
+        }
         const reviewsPromise = getPrReviews(repoInfo.root, st.prNumber);
         const runsPromise = workflowEnabled
           ? getWorkflowRuns(repoInfo.root, workflowConfig.workflow, pr.branch).catch((err) => {
@@ -2089,22 +2341,47 @@ export async function runOrchestrator({
           : Promise.resolve([]);
         const [reviews, runs] = await Promise.all([reviewsPromise, runsPromise]);
 
-        const updatedMs = Date.parse(st.updatedAt || 0) || 0;
+        const cur = stateStore.getSnapshot().prs[pr.id];
+        const updatedMs = Date.parse(cur?.updatedAt || st.updatedAt || 0) || 0;
         const sincePushMs = updatedMs ? Date.now() - updatedMs : Infinity;
         const decision = evaluateReviewState({
-          headSha: st.headSha,
+          headSha: cur?.headSha || st.headSha,
           reviews,
           workflowRuns: runs,
           workflowEnabled,
-          triggeredReviewSha: st.triggeredReviewSha,
+          triggeredReviewSha: cur?.triggeredReviewSha ?? st.triggeredReviewSha,
           sincePushMs,
         });
 
         if (decision.action === 'done') {
-          log('info', pr.id, `DONE (${decision.verdict}): ${decision.reason}`);
+          // awaiting_review -> ready_to_merge requires: non-draft (unless
+          // --keep-draft), completed AI review with no CHANGES_REQUESTED, and
+          // required CI checks passing (when --wait-ci).
+          if (freshIsDraft && !opts.keepDraft) {
+            log('info', pr.id, `Polling PR #${st.prNumber}: still draft; waiting for ready_for_review`);
+            continue;
+          }
+          if (opts.waitCi !== false) {
+            const ci = evaluateCiChecks(await getPrChecks(repoInfo.root, st.prNumber));
+            if (!ci.passing) {
+              if (ci.failing.length > 0) {
+                log('warn', pr.id, `CI failing on PR #${st.prNumber}: ${ci.reason}`);
+                const ciReviews = ci.failing.map((f) => ({
+                  state: 'FAILURE',
+                  body: `CI check "${f.name}" reported ${f.state}`,
+                  user: { login: 'ci' },
+                }));
+                await startFixFlow(pr, ciReviews);
+              } else {
+                log('info', pr.id, `Polling PR #${st.prNumber}: ${ci.reason}`);
+              }
+              continue;
+            }
+          }
+          log('info', pr.id, `READY_TO_MERGE (${decision.verdict}): ${decision.reason}`);
           await stateStore.update((s) => {
             const p = s.prs[pr.id];
-            p.status = 'done';
+            p.status = 'ready_to_merge';
             p.lastError = null;
             p.updatedAt = new Date().toISOString();
             p.finishedAt = p.updatedAt;
@@ -2114,26 +2391,45 @@ export async function runOrchestrator({
           await dispatchWorkflow(repoInfo.root, workflowConfig.workflow, st.prNumber, pr.branch);
           await stateStore.update((s) => {
             const p = s.prs[pr.id];
-            p.triggeredReviewSha = st.headSha;
+            p.triggeredReviewSha = cur?.headSha || st.headSha;
             p.updatedAt = new Date().toISOString();
           });
         } else if (decision.action === 'request_changes') {
           log('warn', pr.id, `Changes requested on PR #${st.prNumber}: ${decision.reason}`);
-          if ((st.reviewRounds || 0) >= opts.maxReviewRounds) {
-            await markBlocked(
-              pr.id,
-              `Exhausted max review rounds (${opts.maxReviewRounds}) on PR #${st.prNumber}`,
-            );
-          } else if (activeWorkers.size < opts.concurrency) {
-            const promise = runFixFlow(pr, decision.blockingReviews).finally(() => {
-              activeWorkers.delete(pr.id);
-            });
-            activeWorkers.set(pr.id, promise);
-          }
+          await startFixFlow(pr, decision.blockingReviews);
         } else if (decision.action === 'blocked') {
           await markBlocked(pr.id, decision.reason);
         } else {
           log('info', pr.id, `Polling PR #${st.prNumber}: ${decision.reason}`);
+        }
+      } catch (err) {
+        log('warn', pr.id, `Poll error (will retry next cycle): ${err.message}`);
+      }
+    }
+  }
+
+  async function pollMergedPrs() {
+    const snap = stateStore.getSnapshot();
+    const candidates = dag.filter((pr) => snap.prs[pr.id]?.status === 'ready_to_merge');
+    for (const pr of candidates) {
+      if (shuttingDown) {
+        return;
+      }
+      const st = stateStore.getSnapshot().prs[pr.id];
+      if (!st || st.status !== 'ready_to_merge' || !st.prNumber) {
+        continue;
+      }
+      try {
+        const mergeState = await getPrMergeState(repoInfo.root, st.prNumber).catch(() => null);
+        if (mergeState === 'MERGED') {
+          log('info', pr.id, `PR #${st.prNumber} merged`);
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.status = 'merged';
+            p.lastError = null;
+            p.updatedAt = new Date().toISOString();
+            p.finishedAt = p.updatedAt;
+          });
         }
       } catch (err) {
         log('warn', pr.id, `Poll error (will retry next cycle): ${err.message}`);
@@ -2193,16 +2489,20 @@ export async function runOrchestrator({
   try {
     while (!shuttingDown) {
       dispatchReadyPrs();
-      await pollReviewingPrs();
-      // Re-dispatch immediately in case a PR just transitioned to `done` and unlocked dependents.
+      await pollAwaitingReviewPrs();
+      await pollMergedPrs();
+      // Re-dispatch immediately in case a PR just reached its target and unlocked dependents.
       dispatchReadyPrs();
 
       const snap = stateStore.getSnapshot();
       const allStates = Object.values(snap.prs);
-      const anyReviewing = allStates.some((p) => p.status === 'reviewing');
+      const pendingWork = allStates.some((p) =>
+        ['implementing', 'pr_opened', 'fixing', 'awaiting_review'].includes(p.status) ||
+        (opts.until === 'merged' && p.status === 'ready_to_merge'),
+      );
       const readyNow = getReadyPrs(dag, snap.prs).filter((pr) => !activeWorkers.has(pr.id));
 
-      if (activeWorkers.size === 0 && !anyReviewing && readyNow.length === 0) {
+      if (activeWorkers.size === 0 && !pendingWork && readyNow.length === 0) {
         break;
       }
 
@@ -2299,7 +2599,7 @@ async function main(argv = process.argv.slice(2)) {
     log(
       'info',
       'orchestrator',
-      `Starting slug="${opts.slug}" repo="${repoInfo.name}" prs=${dag.length} concurrency=${opts.concurrency}`,
+      `Starting slug="${opts.slug}" repo="${repoInfo.name}" prs=${dag.length} concurrency=${opts.concurrency} until=${opts.until}`,
     );
 
     const gitMutex = new AsyncMutex();
@@ -2323,8 +2623,8 @@ async function main(argv = process.argv.slice(2)) {
       return 143;
     }
 
-    const allDone = Object.values(state.prs).every((p) => p.status === 'done');
-    return allDone ? 0 : 1;
+    const allReached = Object.values(state.prs).every((p) => reachesUntil(p.status, opts.until));
+    return allReached ? 0 : 1;
   } finally {
     await releasePidLock(lockPath);
   }

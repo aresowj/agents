@@ -18,14 +18,18 @@ import {
   buildOpenCodeConfig,
   buildWorkflowDispatchArgs,
   computeExecutionWaves,
+  evaluateCiChecks,
   evaluateReviewState,
   extractPlanSectionsFromMarkdown,
   formatBlockingReviewFeedback,
+  formatCiFailureFeedback,
   formatStatusTable,
   getReadyPrs,
   loadPlanSlices,
+  markPrReady,
   parseCliArgs,
   parseSlurpedJsonArray,
+  reachesUntil,
   reconcileStateOnResume,
   releasePidLock,
   resolveReviewWorkflow,
@@ -98,7 +102,7 @@ describe('DAG validation & wave scheduling', () => {
     assert.throws(() => validateDag([]), /non-empty JSON array/i);
   });
 
-  it('selects only pending PRs whose dependencies are all done', () => {
+  it('selects only pending PRs whose dependencies have reached their unlock milestones', () => {
     const dag = validateDag([
       { id: 'pr-1', branch: 'b1', dependsOn: [] },
       { id: 'pr-2', branch: 'b2', dependsOn: [] },
@@ -107,8 +111,8 @@ describe('DAG validation & wave scheduling', () => {
     ]);
 
     const ready = getReadyPrs(dag, {
-      'pr-1': { status: 'done' },
-      'pr-2': { status: 'running' },
+      'pr-1': { status: 'ready_to_merge' },
+      'pr-2': { status: 'implementing' },
       'pr-3': { status: 'pending' },
       'pr-4': { status: 'pending' },
     });
@@ -116,6 +120,62 @@ describe('DAG validation & wave scheduling', () => {
       ready.map((p) => p.id),
       ['pr-3'],
     );
+  });
+
+  it('unlocks single-dependency PRs at ready_to_merge but holds multi-dependency PRs until merged', () => {
+    const dag = validateDag([
+      { id: 'pr-1', branch: 'b1', dependsOn: [] },
+      { id: 'pr-2', branch: 'b2', dependsOn: [] },
+      { id: 'pr-3', branch: 'b3', dependsOn: ['pr-1'] },
+      { id: 'pr-4', branch: 'b4', dependsOn: ['pr-1', 'pr-2'] },
+    ]);
+
+    // Single-dep child unlocks once the parent is ready_to_merge ...
+    let ready = getReadyPrs(dag, {
+      'pr-1': { status: 'ready_to_merge' },
+      'pr-2': { status: 'ready_to_merge' },
+      'pr-3': { status: 'pending' },
+      'pr-4': { status: 'pending' },
+    });
+    assert.deepEqual(
+      ready.map((p) => p.id),
+      ['pr-3'],
+    );
+
+    // ... and the multi-dep child unlocks only once every parent is merged.
+    ready = getReadyPrs(dag, {
+      'pr-1': { status: 'merged' },
+      'pr-2': { status: 'merged' },
+      'pr-3': { status: 'pending' },
+      'pr-4': { status: 'pending' },
+    });
+    assert.deepEqual(
+      ready.map((p) => p.id).sort(),
+      ['pr-3', 'pr-4'],
+    );
+  });
+
+  it('evaluates the --until completion target', () => {
+    assert.equal(reachesUntil('ready_to_merge', 'ready_to_merge'), true);
+    assert.equal(reachesUntil('merged', 'ready_to_merge'), true);
+    assert.equal(reachesUntil('awaiting_review', 'ready_to_merge'), false);
+    assert.equal(reachesUntil('blocked', 'ready_to_merge'), false);
+    assert.equal(reachesUntil('merged', 'merged'), true);
+    assert.equal(reachesUntil('ready_to_merge', 'merged'), false);
+    assert.equal(reachesUntil('ready_to_merge', undefined), true);
+  });
+
+  it('evaluates CI check states', () => {
+    assert.equal(evaluateCiChecks([]).passing, true);
+    assert.equal(evaluateCiChecks([{ name: 'lint', bucket: 'pass', state: 'pass' }]).passing, true);
+    const failing = evaluateCiChecks([{ name: 'tests', bucket: 'fail', state: 'fail' }]);
+    assert.equal(failing.passing, false);
+    assert.equal(failing.failing.length, 1);
+    assert.match(formatCiFailureFeedback(7, failing), /tests/);
+    const pending = evaluateCiChecks([{ name: 'e2e', bucket: 'pending', state: 'pending' }]);
+    assert.equal(pending.passing, false);
+    assert.equal(pending.pending, true);
+    assert.deepEqual(pending.failing, []);
   });
 });
 
@@ -222,7 +282,7 @@ describe('PID lockfile & stale-PID recovery', () => {
 });
 
 describe('Crash resume & --retry-blocked reconciliation', () => {
-  it('resumes interrupted running/fixing PRs cleanly and honors retryBlocked', () => {
+  it('resumes interrupted implementing/fixing PRs cleanly and honors retryBlocked', () => {
     const dag = validateDag([
       { id: 'pr-1', branch: 'b1', dependsOn: [] },
       { id: 'pr-2', branch: 'b2', dependsOn: [] },
@@ -238,17 +298,17 @@ describe('Crash resume & --retry-blocked reconciliation', () => {
       createdAt: '2026-01-01T00:00:00.000Z',
       updatedAt: '2026-01-01T01:00:00.000Z',
       prs: {
-        'pr-1': { id: 'pr-1', branch: 'b1', dependsOn: [], status: 'done', prNumber: 10, headSha: 'aaa' },
-        'pr-2': { id: 'pr-2', branch: 'b2', dependsOn: [], status: 'running', prNumber: null, headSha: null },
+        'pr-1': { id: 'pr-1', branch: 'b1', dependsOn: [], status: 'ready_to_merge', prNumber: 10, headSha: 'aaa' },
+        'pr-2': { id: 'pr-2', branch: 'b2', dependsOn: [], status: 'implementing', prNumber: null, headSha: null },
         'pr-3': { id: 'pr-3', branch: 'b3', dependsOn: ['pr-1'], status: 'fixing', prNumber: 12, headSha: 'bbb', reviewRounds: 1 },
         'pr-4': { id: 'pr-4', branch: 'b4', dependsOn: [], status: 'blocked', prNumber: 13, headSha: 'ccc', reviewRounds: 3, lastError: 'exhausted' },
       },
     };
 
     const resumed = reconcileStateOnResume(crashedState, dag, { slug: 's1', repo: 'demo', retryBlocked: false });
-    assert.equal(resumed.prs['pr-1'].status, 'done');
+    assert.equal(resumed.prs['pr-1'].status, 'ready_to_merge');
     assert.equal(resumed.prs['pr-2'].status, 'pending');
-    assert.equal(resumed.prs['pr-3'].status, 'reviewing');
+    assert.equal(resumed.prs['pr-3'].status, 'awaiting_review');
     assert.equal(resumed.prs['pr-4'].status, 'blocked');
     assert.equal(resumed.prs['pr-5'].status, 'pending');
 
@@ -256,6 +316,35 @@ describe('Crash resume & --retry-blocked reconciliation', () => {
     assert.equal(retried.prs['pr-4'].status, 'pending');
     assert.equal(retried.prs['pr-4'].reviewRounds, 0);
     assert.equal(retried.prs['pr-4'].lastError, null);
+  });
+
+  it('maps legacy state.json statuses (running/reviewing/done) to the new lifecycle', () => {
+    const dag = validateDag([
+      { id: 'pr-1', branch: 'b1', dependsOn: [] },
+      { id: 'pr-2', branch: 'b2', dependsOn: [] },
+      { id: 'pr-3', branch: 'b3', dependsOn: [] },
+      { id: 'pr-4', branch: 'b4', dependsOn: [] },
+    ]);
+
+    const legacyState = {
+      version: 1,
+      slug: 's1',
+      repo: 'demo',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T01:00:00.000Z',
+      prs: {
+        'pr-1': { id: 'pr-1', branch: 'b1', dependsOn: [], status: 'running', prNumber: null, headSha: null },
+        'pr-2': { id: 'pr-2', branch: 'b2', dependsOn: [], status: 'reviewing', prNumber: 20, headSha: 'ddd' },
+        'pr-3': { id: 'pr-3', branch: 'b3', dependsOn: [], status: 'done', prNumber: 21, headSha: 'eee' },
+        'pr-4': { id: 'pr-4', branch: 'b4', dependsOn: [], status: 'fixing', prNumber: null, headSha: null },
+      },
+    };
+
+    const resumed = reconcileStateOnResume(legacyState, dag, { slug: 's1', repo: 'demo' });
+    assert.equal(resumed.prs['pr-1'].status, 'pending');
+    assert.equal(resumed.prs['pr-2'].status, 'awaiting_review');
+    assert.equal(resumed.prs['pr-3'].status, 'ready_to_merge');
+    assert.equal(resumed.prs['pr-4'].status, 'pending');
   });
 });
 
@@ -757,13 +846,15 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
             dispatchedBranches.push(branch);
           },
           fetchPrDiff: async () => 'diff --git a/a.js b/a.js\n+console.log(1)\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
         },
       });
 
-      assert.equal(state.prs['pr-1'].status, 'done');
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
       assert.equal(state.prs['pr-1'].reviewRounds, 1);
       assert.equal(state.prs['pr-2'].status, 'blocked');
-      assert.equal(state.prs['pr-3'].status, 'done');
+      assert.equal(state.prs['pr-3'].status, 'ready_to_merge');
       assert.deepEqual(dispatchedBranches, ['feat/1']);
 
       // Verify pr-1 had an implement call and a fresh fix call with inline comments, and pr-3 received pr-1's note path
@@ -782,7 +873,7 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
     }
   });
 
-  it('transitions directly to reviewing on resume when existing worktree already has an open PR with commits ahead', async () => {
+  it('transitions directly to awaiting_review on resume when existing worktree already has an open PR with commits ahead', async () => {
     const dir = await makeTempDir();
     try {
       const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
@@ -839,11 +930,13 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
               submitted_at: '2026-01-01T00:05:00Z',
             },
           ],
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
         },
       });
 
       assert.equal(workerInvocations, 0, 'should skip re-running implementation worker');
-      assert.equal(state.prs['pr-1'].status, 'done');
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
       assert.equal(state.prs['pr-1'].prNumber, 88);
       assert.equal(state.prs['pr-1'].headSha, 'existing-sha-1');
     } finally {
@@ -912,6 +1005,8 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
           ],
           fetchWorkflowRuns: async () => [],
           fetchPrDiff: async () => '+fix\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
         },
       });
 
@@ -919,6 +1014,599 @@ describe('End-to-end orchestrator scheduling, review-fix loop, and failure isola
       assert.equal(state.prs['pr-1'].status, 'blocked');
       assert.equal(state.prs['pr-1'].reviewRounds, 2);
       assert.match(state.prs['pr-1'].lastError, /Exhausted max review rounds/i);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Draft PR ready-for-review handling', () => {
+  it('marks a draft PR ready after implementation before transitioning to awaiting_review', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'draft-impl', repo: 'demo' }),
+      );
+
+      const markReadyCalls = [];
+      const statusAtReadyCall = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'draft-impl',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+          keepDraft: false,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async () => ({ code: 0, signal: null, timedOut: false, error: null }),
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({
+            number: 91,
+            headRefOid: 'sha-draft-1',
+            // Simulate GitHub flipping isDraft after `gh pr ready` runs.
+            isDraft: markReadyCalls.length === 0,
+          }),
+          fetchPrReviews: async () => [
+            {
+              id: 800,
+              commit_id: 'sha-draft-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          markPrReady: async (_root, prNumber) => {
+            statusAtReadyCall.push(stateStore.getSnapshot().prs['pr-1'].status);
+            markReadyCalls.push(prNumber);
+          },
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+        },
+      });
+
+      assert.deepEqual(markReadyCalls, [91]);
+      // Must run after pr_opened is recorded but before awaiting_review.
+      assert.deepEqual(statusAtReadyCall, ['pr_opened']);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+      assert.equal(state.prs['pr-1'].prNumber, 91);
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips gh pr ready for non-draft PRs', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'nodraft', repo: 'demo' }),
+      );
+
+      const markReadyCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'nodraft',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+          keepDraft: false,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async () => ({ code: 0, signal: null, timedOut: false, error: null }),
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 92, headRefOid: 'sha-ready-1', isDraft: false }),
+          fetchPrReviews: async () => [
+            {
+              id: 801,
+              commit_id: 'sha-ready-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          markPrReady: async (_root, prNumber) => {
+            markReadyCalls.push(prNumber);
+          },
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+        },
+      });
+
+      assert.deepEqual(markReadyCalls, []);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('marks a draft PR ready on the resume path without re-running the worker', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      const initial = reconcileStateOnResume(null, dag, { slug: 'draft-resume', repo: 'demo' });
+      initial.prs['pr-1'].worktreePath = path.join(dir, 'wt', 'pr-1');
+      await stateStore.saveInitial(initial);
+
+      const markReadyCalls = [];
+      const statusAtReadyCall = [];
+      let workerInvocations = 0;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'draft-resume',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: 'openrouter/test/model',
+          effort: '',
+          keepDraft: false,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: true,
+          }),
+          hasCommitsAhead: async () => true,
+          runOpenCodeWorker: async () => {
+            workerInvocations += 1;
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          fetchPrInfo: async () => ({
+            number: 93,
+            headRefOid: 'existing-sha-1',
+            isDraft: markReadyCalls.length === 0,
+          }),
+          fetchPrReviews: async () => [
+            {
+              id: 802,
+              commit_id: 'existing-sha-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          markPrReady: async (_root, prNumber) => {
+            statusAtReadyCall.push(stateStore.getSnapshot().prs['pr-1'].status);
+            markReadyCalls.push(prNumber);
+          },
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+        },
+      });
+
+      assert.equal(workerInvocations, 0, 'should skip re-running implementation worker');
+      assert.deepEqual(markReadyCalls, [93]);
+      assert.deepEqual(statusAtReadyCall, ['pr_opened']);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors --keep-draft and leaves draft PRs untouched', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'keep-draft', repo: 'demo' }),
+      );
+
+      const parsed = parseCliArgs(['--slug', 's', '--plan', './p.md', '--dag', './d.json', '--keep-draft']);
+      assert.equal(parsed.keepDraft, true);
+
+      const markReadyCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'keep-draft',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: true,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async () => ({ code: 0, signal: null, timedOut: false, error: null }),
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 94, headRefOid: 'sha-keep-1', isDraft: true }),
+          fetchPrReviews: async () => [
+            {
+              id: 803,
+              commit_id: 'sha-keep-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer' },
+              submitted_at: '2026-01-01T00:05:00Z',
+            },
+          ],
+          markPrReady: async (_root, prNumber) => {
+            markReadyCalls.push(prNumber);
+          },
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+        },
+      });
+
+      assert.deepEqual(markReadyCalls, []);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('instructs the implement worker to open the PR ready for review, not draft', () => {
+    const prompt = buildImplementPrompt({
+      pr: { id: 'pr-1', branch: 'feat/1', dependsOn: [] },
+      planSlice: { combined: '# Plan\n\n## pr-1\nDo X.' },
+      depNotePaths: [],
+      ownNotePath: '/state/notes/pr-1.md',
+      baseBranch: 'main',
+    });
+    assert.match(prompt, /ready for review/i);
+    assert.match(prompt, /gh pr ready/i);
+  });
+});
+
+describe('Full lifecycle state machine', () => {
+  it('progresses awaiting_review -> fixing -> ready_to_merge -> merged with --until merged', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'full-cycle', repo: 'demo' }),
+      );
+
+      let sha = null;
+      let fixCalls = 0;
+      const markReadyCalls = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'full-cycle',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'merged',
+          waitCi: true,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prompt }) => {
+            if (prompt.includes('Blocking Review Feedback')) {
+              fixCalls += 1;
+              sha = 'sha-2';
+            } else {
+              sha = 'sha-1';
+            }
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 95, headRefOid: sha, isDraft: false, state: 'OPEN' }),
+          fetchPrReviews: async () => {
+            if (sha === 'sha-1') {
+              return [
+                {
+                  id: 901,
+                  commit_id: 'sha-1',
+                  state: 'CHANGES_REQUESTED',
+                  body: 'Please handle the edge case',
+                  user: { login: 'reviewer-bot' },
+                  submitted_at: '2026-01-01T00:01:00Z',
+                },
+              ];
+            }
+            return [
+              {
+                id: 902,
+                commit_id: 'sha-2',
+                state: 'APPROVED',
+                body: 'LGTM',
+                user: { login: 'reviewer-bot' },
+                submitted_at: '2026-01-01T00:02:00Z',
+              },
+            ];
+          },
+          fetchPrReviewComments: async () => [],
+          fetchWorkflowRuns: async () => [],
+          fetchPrDiff: async () => 'diff --git a/a.js b/a.js\n+fix\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'MERGED',
+          markPrReady: async (_root, prNumber) => {
+            markReadyCalls.push(prNumber);
+          },
+        },
+      });
+
+      assert.equal(fixCalls, 1);
+      assert.deepEqual(markReadyCalls, []);
+      assert.equal(state.prs['pr-1'].reviewRounds, 1);
+      assert.equal(state.prs['pr-1'].status, 'merged');
+      assert.ok(reachesUntil(state.prs['pr-1'].status, 'merged'));
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats failing CI as a fix round and reaches ready_to_merge once CI is green', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'ci-fix', repo: 'demo' }),
+      );
+
+      let sha = 'sha-1';
+      let fixCalls = 0;
+      let checksCalls = 0;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'ci-fix',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prompt }) => {
+            if (prompt.includes('Blocking Review Feedback')) {
+              fixCalls += 1;
+              sha = 'sha-2';
+            }
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 96, headRefOid: sha, isDraft: false, state: 'OPEN' }),
+          fetchPrReviews: async () => [
+            {
+              id: 903,
+              commit_id: sha,
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer-bot' },
+              submitted_at: '2026-01-01T00:02:00Z',
+            },
+          ],
+          fetchPrReviewComments: async () => [],
+          fetchPrChecks: async () => {
+            checksCalls += 1;
+            if (checksCalls <= 1) {
+              return [{ name: 'tests', bucket: 'fail', state: 'fail' }];
+            }
+            return [];
+          },
+          fetchPrDiff: async () => 'diff --git a/a.js b/a.js\n+fix\n',
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.equal(fixCalls, 1);
+      assert.equal(state.prs['pr-1'].reviewRounds, 1);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('waits on pending CI without consuming a fix round', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'ci-pending', repo: 'demo' }),
+      );
+
+      let fixCalls = 0;
+      let checksCalls = 0;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'ci-pending',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prompt }) => {
+            if (prompt.includes('Blocking Review Feedback')) {
+              fixCalls += 1;
+            }
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 97, headRefOid: 'sha-1', isDraft: false, state: 'OPEN' }),
+          fetchPrReviews: async () => [
+            {
+              id: 904,
+              commit_id: 'sha-1',
+              state: 'APPROVED',
+              body: 'LGTM',
+              user: { login: 'reviewer-bot' },
+              submitted_at: '2026-01-01T00:02:00Z',
+            },
+          ],
+          fetchPrChecks: async () => {
+            checksCalls += 1;
+            if (checksCalls <= 2) {
+              return [{ name: 'e2e', bucket: 'pending', state: 'pending' }];
+            }
+            return [];
+          },
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.equal(fixCalls, 0);
+      assert.equal(state.prs['pr-1'].reviewRounds, 0);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }
@@ -987,7 +1675,7 @@ describe('CLI --dry-run and --status smoke tests', () => {
         slug: 'demo-slug',
         repo: 'my-repo',
         prs: {
-          'pr-1': { id: 'pr-1', status: 'done', prNumber: 42, reviewRounds: 1, branch: 'feat/1', headSha: 'abcdef123456', lastError: null },
+          'pr-1': { id: 'pr-1', status: 'ready_to_merge', prNumber: 42, reviewRounds: 1, branch: 'feat/1', headSha: 'abcdef123456', lastError: null },
         },
       });
 
@@ -1003,8 +1691,8 @@ describe('CLI --dry-run and --status smoke tests', () => {
       ]);
 
       assert.match(stdout, /Slug: demo-slug/);
-      assert.match(stdout, /pr-1\s+done\s+#42\s+1\s+feat\/1\s+abcdef1/);
-      assert.match(formatStatusTable(store.getSnapshot()), /done=1/);
+      assert.match(stdout, /pr-1\s+ready_to_merge\s+#42\s+1\s+feat\/1\s+abcdef1/);
+      assert.match(formatStatusTable(store.getSnapshot()), /ready_to_merge=1/);
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
     }
@@ -1026,7 +1714,20 @@ describe('CLI --dry-run and --status smoke tests', () => {
     assert.equal(parsed.slug, 'plan-1');
     assert.equal(parsed.concurrency, 4);
     assert.equal(parsed.maxReviewRounds, 5);
+    assert.equal(parsed.until, 'ready_to_merge');
+    assert.equal(parsed.waitCi, true);
 
+    const merged = parseCliArgs([
+      '--slug', 'plan-1', '--plan', './plan.md', '--dag', './dag.json',
+      '--until', 'merged', '--no-wait-ci',
+    ]);
+    assert.equal(merged.until, 'merged');
+    assert.equal(merged.waitCi, false);
+
+    assert.throws(
+      () => parseCliArgs(['--slug', 's', '--plan', './p.md', '--dag', './d.json', '--until', 'done']),
+      /Invalid --until/i,
+    );
     assert.throws(() => parseCliArgs(['--slug', '../escape', '--status']), /Invalid --slug/i);
     assert.throws(() => parseCliArgs(['--slug', 'ok']), /Missing required flag: --plan/i);
   });
