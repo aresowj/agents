@@ -97,7 +97,7 @@ const SCRIPT_FILE = fileURLToPath(import.meta.url);
 
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DEFAULT_CONCURRENCY = 2;
-const DEFAULT_MAX_REVIEW_ROUNDS = 3;
+const DEFAULT_MAX_REVIEW_ROUNDS = 8;
 const DEFAULT_MAX_REBASE_ROUNDS = 2;
 const DEFAULT_POLL_INTERVAL_SEC = 60;
 const DEFAULT_MAX_STEPS = 0;
