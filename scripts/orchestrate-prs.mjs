@@ -98,6 +98,7 @@ const SCRIPT_FILE = fileURLToPath(import.meta.url);
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const DEFAULT_CONCURRENCY = 2;
 const DEFAULT_MAX_REVIEW_ROUNDS = 8;
+const DEFAULT_MAX_COMMENT_ROUNDS = 1;
 const DEFAULT_MAX_REBASE_ROUNDS = 2;
 const DEFAULT_POLL_INTERVAL_SEC = 60;
 const DEFAULT_MAX_STEPS = 0;
@@ -221,6 +222,7 @@ export function printUsage(stream = process.stdout) {
       'Options:',
       `  --concurrency <n>          Max parallel PRs (default: ${DEFAULT_CONCURRENCY})`,
       `  --max-review-rounds <n>    Max review-fix rounds per PR (default: ${DEFAULT_MAX_REVIEW_ROUNDS})`,
+      `  --max-comment-rounds <n>   Max non-blocking COMMENT triage rounds per PR (default: ${DEFAULT_MAX_COMMENT_ROUNDS}; 0 disables the extra pass)`,
       `  --max-rebase-rounds <n>    Max conflict-resolver rounds per PR (default: ${DEFAULT_MAX_REBASE_ROUNDS}; 0 disables resolver workers)`,
       '  --keep-opencode-sessions   Keep worker sessions in the main OpenCode DB (default: off; isolated temp XDG_DATA_HOME otherwise)',
       `  --poll-interval-sec <n>    GitHub review poll interval in seconds (default: ${DEFAULT_POLL_INTERVAL_SEC})`,
@@ -255,6 +257,7 @@ export function parseCliArgs(argv) {
       repo: { type: 'string' },
       concurrency: { type: 'string', default: String(DEFAULT_CONCURRENCY) },
       'max-review-rounds': { type: 'string', default: String(DEFAULT_MAX_REVIEW_ROUNDS) },
+      'max-comment-rounds': { type: 'string', default: String(DEFAULT_MAX_COMMENT_ROUNDS) },
       'max-rebase-rounds': { type: 'string', default: String(DEFAULT_MAX_REBASE_ROUNDS) },
       'keep-opencode-sessions': { type: 'boolean', default: false },
       'poll-interval-sec': { type: 'string', default: String(DEFAULT_POLL_INTERVAL_SEC) },
@@ -311,6 +314,7 @@ export function parseCliArgs(argv) {
     repo: values.repo ? path.resolve(values.repo) : process.cwd(),
     concurrency: parsePositiveInt(values.concurrency, '--concurrency'),
     maxReviewRounds: parsePositiveInt(values['max-review-rounds'], '--max-review-rounds'),
+    maxCommentRounds: parseNonNegativeInt(values['max-comment-rounds'], '--max-comment-rounds'),
     maxRebaseRounds: parseNonNegativeInt(values['max-rebase-rounds'], '--max-rebase-rounds'),
     keepOpencodeSessions: values['keep-opencode-sessions'] === true,
     pollIntervalSec: parsePositiveInt(values['poll-interval-sec'], '--poll-interval-sec'),
@@ -856,6 +860,7 @@ export function createInitialPrState(pr) {
     headSha: null,
     worktreePath: null,
     reviewRounds: 0,
+    commentRounds: 0,
     rebaseRounds: 0,
     workerPid: null,
     workerKind: null,
@@ -903,6 +908,9 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     }
     if (typeof existing.rebaseRounds !== 'number') {
       existing.rebaseRounds = 0;
+    }
+    if (typeof existing.commentRounds !== 'number') {
+      existing.commentRounds = 0;
     }
     for (const k of ['workerPid', 'workerKind', 'workerExitFile', 'workerStartedAt', 'workerBaseSha']) {
       if (existing[k] === undefined) {
@@ -957,6 +965,7 @@ export function reconcileStateOnResume(existingState, dag, { slug, repo, retryBl
     } else if (existing.status === 'blocked' && retryBlocked) {
       existing.status = 'pending';
       existing.reviewRounds = 0;
+      existing.commentRounds = 0;
       existing.rebaseRounds = 0;
       existing.lastError = null;
       existing.finishedAt = null;
@@ -1193,6 +1202,32 @@ export function buildFixPrompt({ pr, prNumber, reviewBody, prDiff, ownNotePath, 
   ].join('\n');
 }
 
+export function buildCommentTriagePrompt({ pr, prNumber, reviewBody, prDiff, ownNotePath, round, maxRounds }) {
+  let diffSection = prDiff || '(empty diff)';
+  if (diffSection.length > MAX_DIFF_CHARS) {
+    diffSection = `${diffSection.slice(0, MAX_DIFF_CHARS)}\n\n... [diff truncated at ${MAX_DIFF_CHARS} chars; run \`gh pr diff ${prNumber}\` locally for the full diff]`;
+  }
+
+  return [
+    `You are triaging non-blocking PR review feedback for PR #${prNumber} ("${pr.id}", branch "${pr.branch}", comment-triage round ${round}/${maxRounds}).`,
+    '',
+    '## Non-Blocking Review Feedback',
+    reviewBody.trim() || '(no review body text)',
+    '',
+    '## Current PR Diff',
+    '```diff',
+    diffSection,
+    '```',
+    '',
+    '## Instructions',
+    '1. Review each non-blocking finding objectively on its own merits.',
+    '2. Fix any valid bug, edge case, correctness/security issue, or missing test you find; run the targeted tests and ensure everything passes.',
+    `3. Commit any fixes cleanly on branch "${pr.branch}" and push to origin.`,
+    '4. If all remaining comments are pure nits, stylistic preferences, or false positives, make NO code changes and exit 0 cleanly.',
+    `5. If public interfaces or contracts changed, update your brief (<15 lines) handoff note at: ${ownNotePath}`,
+  ].join('\n');
+}
+
 // ---------------------------------------------------------------------------
 // Review Verdict & Debounce State Machine (Zero-Token Polling)
 // ---------------------------------------------------------------------------
@@ -1212,6 +1247,25 @@ function isAutomatedReview(review) {
   return false;
 }
 
+export function normalizeInlineCommentsForDecision(inlineComments) {
+  if (!inlineComments) {
+    return [];
+  }
+  if (inlineComments instanceof Map) {
+    const out = [];
+    for (const list of inlineComments.values()) {
+      if (Array.isArray(list)) {
+        out.push(...list);
+      }
+    }
+    return out;
+  }
+  if (Array.isArray(inlineComments)) {
+    return inlineComments;
+  }
+  return [];
+}
+
 export function evaluateReviewState({
   headSha,
   reviews = [],
@@ -1221,7 +1275,41 @@ export function evaluateReviewState({
   nowMs = Date.now(),
   sincePushMs = Infinity,
   debounceGraceMs = DEFAULT_DEBOUNCE_GRACE_MS,
+  commentRounds = 0,
+  maxCommentRounds = DEFAULT_MAX_COMMENT_ROUNDS,
+  inlineComments = [],
 }) {
+  const effectiveCommentRounds = typeof commentRounds === 'number' ? commentRounds : 0;
+  const effectiveMaxCommentRounds =
+    typeof maxCommentRounds === 'number' ? maxCommentRounds : DEFAULT_MAX_COMMENT_ROUNDS;
+  const flatInline = normalizeInlineCommentsForDecision(inlineComments);
+  const hasInlineContent = flatInline.some((c) => String(c?.body || '').trim());
+
+  const decideComment = (commentReviews, baseReason) => {
+    const hasBodyContent = (commentReviews || []).some((r) => String(r?.body || '').trim());
+    const hasContent = hasBodyContent || hasInlineContent;
+    if (!hasContent) {
+      return {
+        action: 'ready_to_merge',
+        verdict: 'COMMENT',
+        reason: `${baseReason} (no comment findings on ${headSha.slice(0, 7)})`,
+      };
+    }
+    if (effectiveCommentRounds < effectiveMaxCommentRounds) {
+      return {
+        action: 'comment_triage',
+        reason: `${baseReason} (${(commentReviews || []).length} non-blocking review(s) on ${headSha.slice(0, 7)})`,
+        commentReviews: [...(commentReviews || [])],
+        inlineComments: [...flatInline],
+      };
+    }
+    return {
+      action: 'ready_to_merge',
+      verdict: 'COMMENT',
+      reason: `${baseReason} (comment rounds exhausted ${effectiveCommentRounds}/${effectiveMaxCommentRounds} on ${headSha.slice(0, 7)})`,
+    };
+  };
+
   if (!headSha) {
     return { action: 'wait', reason: 'missing headSha' };
   }
@@ -1281,22 +1369,22 @@ export function evaluateReviewState({
       (r) => String(r.state || '').toUpperCase() === 'APPROVED',
     );
     if (hasApprove) {
+      // Explicit APPROVE wins immediately — never run the extra comment-triage worker.
       return {
-        action: 'done',
+        action: 'ready_to_merge',
         verdict: 'APPROVE',
         reason: `review verdict APPROVE on ${headSha.slice(0, 7)}`,
       };
     }
 
-    // Bare COMMENTED reviews: accept immediately when no review workflow is enabled,
+    // Bare COMMENTED reviews: triage once when no review workflow is enabled,
     // or when workflow succeeded / review matches automated review marker or actor.
+    const commentReviews = latestReviews.filter((r) =>
+      ['COMMENTED', 'COMMENT'].includes(String(r.state || '').toUpperCase()),
+    );
     const hasAutomatedComment = latestReviews.some((r) => isAutomatedReview(r));
-    if (!workflowEnabled || succeededRun || hasAutomatedComment) {
-      return {
-        action: 'done',
-        verdict: 'COMMENT',
-        reason: `review verdict COMMENT on ${headSha.slice(0, 7)}`,
-      };
+    if (commentReviews.length > 0 && (!workflowEnabled || succeededRun || hasAutomatedComment)) {
+      return decideComment(commentReviews, `review verdict COMMENT on ${headSha.slice(0, 7)}`);
     }
   }
 
@@ -1318,11 +1406,14 @@ export function evaluateReviewState({
     // Workflow succeeded without submitting a REQUEST_CHANGES review.
     const completedAt = Date.parse(succeededRun.updatedAt || succeededRun.updated_at || 0) || 0;
     if (!completedAt || nowMs - completedAt >= debounceGraceMs) {
-      return {
-        action: 'done',
-        verdict: 'COMMENT',
-        reason: `review workflow succeeded with no blocking reviews on ${headSha.slice(0, 7)}`,
-      };
+      // Workflow succeeded cleanly: triage any inline findings once, else merge-ready.
+      const commentReviews = latestReviews.filter((r) =>
+        ['COMMENTED', 'COMMENT'].includes(String(r.state || '').toUpperCase()),
+      );
+      return decideComment(
+        commentReviews,
+        `review workflow succeeded with no blocking reviews on ${headSha.slice(0, 7)}`,
+      );
     }
     return { action: 'wait', reason: 'review workflow just finished; waiting for review record' };
   }
@@ -2240,7 +2331,7 @@ function formatDryRunOutput({ opts, repoInfo, stateDir, dag, waves, planSlices }
     `Repo:          ${repoInfo.root} (${repoInfo.name})`,
     `State dir:     ${stateDir}`,
     `Worktree root: ${opts.worktreeRoot}`,
-    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} maxRebaseRounds=${opts.maxRebaseRounds ?? DEFAULT_MAX_REBASE_ROUNDS} keepOpencodeSessions=${opts.keepOpencodeSessions === true} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
+    `Settings:      concurrency=${opts.concurrency} maxReviewRounds=${opts.maxReviewRounds} maxCommentRounds=${opts.maxCommentRounds ?? DEFAULT_MAX_COMMENT_ROUNDS} pollIntervalSec=${opts.pollIntervalSec} maxSteps=${opts.maxSteps} maxFixSteps=${maxFixSteps} maxRebaseRounds=${opts.maxRebaseRounds ?? DEFAULT_MAX_REBASE_ROUNDS} keepOpencodeSessions=${opts.keepOpencodeSessions === true} timeoutSec=${opts.timeoutSec} until=${opts.until} autoMerge=${opts.autoMerge === true} mergeMethod=${opts.mergeMethod || DEFAULT_MERGE_METHOD} waitCi=${opts.waitCi !== false} keepDraft=${opts.keepDraft} (maxSteps 0 = uncapped; --timeout-sec is the safety cap)`,
     '',
     'Execution Waves:',
   ];
@@ -2547,6 +2638,73 @@ export async function runOrchestrator({
     });
   }
 
+  async function finalizeCommentTriageFlow(pr, res, worktreePath) {
+    const cur = stateStore.getSnapshot().prs[pr.id];
+    const round = cur?.commentRounds || 0;
+    if (res.timedOut) {
+      await markBlocked(pr.id, `Comment-triage worker round ${round} timed out after ${opts.timeoutSec}s`);
+      return;
+    }
+    if (res.code !== 0 && !res.signal) {
+      await markBlocked(
+        pr.id,
+        `Comment-triage worker round ${round} exited with code ${res.code}${res.error ? ` (${res.error})` : ''}`,
+      );
+      return;
+    }
+    if (res.signal) {
+      log('warn', pr.id, `Comment-triage worker interrupted (${res.signal}); resuming review polling`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'awaiting_review';
+        clearWorkerState(p);
+        p.lastError = `Comment-triage worker interrupted (${res.signal}); re-polling review state`;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+      });
+      return;
+    }
+
+    if (await checkConflicts(worktreePath)) {
+      await markBlocked(pr.id, `Git conflict detected in worktree after comment-triage round ${round}`);
+      return;
+    }
+
+    const fresh = stateStore.getSnapshot().prs[pr.id];
+    const prInfo = await getPrInfo(repoInfo.root, pr.branch);
+    const newSha = prInfo?.headRefOid || (await getWorktreeHead(worktreePath));
+    if (!newSha) {
+      await markBlocked(pr.id, `Comment-triage worker round ${round} left HEAD unreadable`);
+      return;
+    }
+    if (newSha !== fresh.headSha) {
+      log('info', pr.id, `Comment-triage round ${round} pushed ${newSha.slice(0, 7)}; resuming review polling`);
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'awaiting_review';
+        p.headSha = newSha;
+        p.triggeredReviewSha = null;
+        p.lastError = null;
+        p.finishedAt = null;
+        p.updatedAt = new Date().toISOString();
+        clearWorkerState(p);
+      });
+      return;
+    }
+
+    // Worker made no changes (no valid findings remained): advance straight to
+    // ready_to_merge — never mark blocked for a clean no-op triage.
+    log('info', pr.id, `Comment-triage round ${round} made no changes; advancing to ready_to_merge`);
+    await stateStore.update((s) => {
+      const p = s.prs[pr.id];
+      p.status = 'ready_to_merge';
+      p.lastError = null;
+      p.updatedAt = new Date().toISOString();
+      p.finishedAt = p.updatedAt;
+      clearWorkerState(p);
+    });
+  }
+
   async function finalizeRebaseFlow(pr, res, worktreePath) {
     const cur = stateStore.getSnapshot().prs[pr.id];
     if (res.timedOut) {
@@ -2625,6 +2783,8 @@ export async function runOrchestrator({
         await finalizeImplementFlow(pr, res, worktreePath);
       } else if (kind === 'rebase') {
         await finalizeRebaseFlow(pr, res, worktreePath);
+      } else if (kind === 'comment_triage') {
+        await finalizeCommentTriageFlow(pr, res, worktreePath);
       } else {
         await finalizeFixFlow(pr, res, worktreePath);
       }
@@ -2984,6 +3144,123 @@ export async function runOrchestrator({
     }
   }
 
+  async function runCommentTriageFlow(pr, commentReviews) {
+    const maxCommentRounds = opts.maxCommentRounds ?? DEFAULT_MAX_COMMENT_ROUNDS;
+    const snap = stateStore.getSnapshot();
+    const prState = snap.prs[pr.id];
+    const nextRound = (prState.commentRounds || 0) + 1;
+    const workerKind = 'comment_triage';
+
+    if ((prState.commentRounds || 0) >= maxCommentRounds) {
+      return;
+    }
+
+    const ownNotePath = path.join(notesDir, `${pr.id}.md`);
+    const logPath = path.join(logsDir, `${pr.id}.log`);
+    let worktreePath =
+      prState.worktreePath || path.join(opts.worktreeRoot, `${repoInfo.name}-${opts.slug}-${pr.id}`);
+
+    try {
+      if (!worktreePath || !fs.existsSync(worktreePath)) {
+        log('info', pr.id, `Worktree missing at ${worktreePath || '(unset)'}; re-creating before comment-triage round ${nextRound}`);
+        const prepared = await prepareWt({
+          repoRoot: repoInfo.root,
+          repoName: repoInfo.name,
+          slug: opts.slug,
+          pr,
+          dagById,
+          worktreeRoot: opts.worktreeRoot,
+          gitMutex,
+        });
+        worktreePath = prepared.worktreePath;
+        await stateStore.update((s) => {
+          const p = s.prs[pr.id];
+          p.worktreePath = worktreePath;
+          p.updatedAt = new Date().toISOString();
+        });
+      }
+
+      await stateStore.update((s) => {
+        const p = s.prs[pr.id];
+        p.status = 'fixing';
+        p.commentRounds = nextRound;
+        p.updatedAt = new Date().toISOString();
+        p.lastError = null;
+      });
+
+      const commentsByReviewId = new Map();
+      for (const r of commentReviews || []) {
+        if (r.id != null) {
+          try {
+            const inlineComments = await getPrReviewComments(repoInfo.root, prState.prNumber, r.id);
+            if (Array.isArray(inlineComments) && inlineComments.length > 0) {
+              commentsByReviewId.set(r.id, inlineComments);
+            }
+          } catch (err) {
+            log('warn', pr.id, `Could not fetch inline comments for review ${r.id}: ${err.message}`);
+          }
+        }
+      }
+
+      const reviewBody = formatBlockingReviewFeedback(commentReviews || [], commentsByReviewId);
+
+      const prDiff = await getPrDiff(repoInfo.root, prState.prNumber);
+      const prompt = buildCommentTriagePrompt({
+        pr,
+        prNumber: prState.prNumber,
+        reviewBody,
+        prDiff,
+        ownNotePath,
+        round: nextRound,
+        maxRounds: maxCommentRounds,
+      });
+
+      log(
+        'info',
+        pr.id,
+        `Starting comment-triage worker (round ${nextRound}/${maxCommentRounds}) for PR #${prState.prNumber}`,
+      );
+      const res = await runWorker({
+        worktreePath,
+        logPath,
+        slug: opts.slug,
+        prId: pr.id,
+        model: pr.model || opts.model || '',
+        effort: pr.effort || opts.effort || '',
+        maxSteps: opts.maxFixSteps ?? opts.maxSteps,
+        timeoutSec: opts.timeoutSec,
+        prompt,
+        modelOptionsEnv: process.env.ORCHESTRATOR_MODEL_OPTIONS || '',
+        activeChildren,
+        runsDir: path.join(stateDir, 'runs'),
+        signal: abortController.signal,
+        keepOpencodeSessions: opts.keepOpencodeSessions === true,
+        onLaunched: async ({ pid, exitFile }) => {
+          const fresh = stateStore.getSnapshot().prs[pr.id];
+          await stateStore.update((s) => {
+            const p = s.prs[pr.id];
+            p.workerPid = pid;
+            p.workerKind = workerKind;
+            p.workerExitFile = exitFile;
+            p.workerStartedAt = new Date().toISOString();
+            p.workerBaseSha = fresh?.headSha ?? null;
+            p.updatedAt = new Date().toISOString();
+          });
+        },
+      });
+
+      if (shuttingDown) {
+        return;
+      }
+
+      await finalizeCommentTriageFlow(pr, res, worktreePath);
+    } catch (err) {
+      if (!shuttingDown) {
+        await markBlocked(pr.id, err.message || String(err));
+      }
+    }
+  }
+
   const workflowConfig =
     deps.fetchWorkflowRuns && opts.workflow && String(opts.workflow).toLowerCase() !== 'none'
       ? { enabled: true, workflow: opts.workflow, reason: 'injected' }
@@ -3012,6 +3289,23 @@ export async function runOrchestrator({
     // moves on to other PRs instead of awaiting this fix worker (mirrors
     // dispatchReadyPrs for implement workers; runFixFlow already records its
     // own failures via markBlocked).
+  }
+
+  function startCommentTriageFlow(pr, commentReviews) {
+    const maxCommentRounds = opts.maxCommentRounds ?? DEFAULT_MAX_COMMENT_ROUNDS;
+    const st = stateStore.getSnapshot().prs[pr.id];
+    if ((st?.commentRounds || 0) >= maxCommentRounds) {
+      return Promise.resolve();
+    }
+    if (activeWorkers.size >= opts.concurrency) {
+      return Promise.resolve();
+    }
+    const promise = runCommentTriageFlow(pr, commentReviews).finally(() => {
+      activeWorkers.delete(pr.id);
+    });
+    activeWorkers.set(pr.id, promise);
+    // Fire-and-forget like startFixFlow: the poll loop keeps polling other PRs
+    // while this non-blocking triage worker runs.
   }
 
   async function pollAwaitingReviewPrs() {
@@ -3083,16 +3377,73 @@ export async function runOrchestrator({
         const cur = stateStore.getSnapshot().prs[pr.id];
         const updatedMs = Date.parse(cur?.updatedAt || st.updatedAt || 0) || 0;
         const sincePushMs = updatedMs ? Date.now() - updatedMs : Infinity;
-        const decision = evaluateReviewState({
+        const maxCommentRounds = opts.maxCommentRounds ?? DEFAULT_MAX_COMMENT_ROUNDS;
+        let decision = evaluateReviewState({
           headSha: cur?.headSha || st.headSha,
           reviews,
           workflowRuns: runs,
           workflowEnabled,
           triggeredReviewSha: cur?.triggeredReviewSha ?? st.triggeredReviewSha,
           sincePushMs,
+          commentRounds: cur?.commentRounds || 0,
+          maxCommentRounds,
+          inlineComments: [],
         });
 
-        if (decision.action === 'done') {
+        // Inline-only findings: a COMMENTED review with an empty body can still
+        // carry inline comments. When the body-only decision is merge-ready for
+        // lack of findings, fetch inline comments once and re-evaluate.
+        if (
+          decision.action === 'ready_to_merge' &&
+          decision.verdict === 'COMMENT' &&
+          /no comment findings/i.test(decision.reason || '') &&
+          (cur?.commentRounds || 0) < maxCommentRounds
+        ) {
+          try {
+            const headForInline = cur?.headSha || st.headSha;
+            const shaCommentReviews = (reviews || []).filter((r) => {
+              const commitId = r.commit_id || r.commit?.oid;
+              const stateUpper = String(r.state || '').toUpperCase();
+              return (
+                commitId === headForInline &&
+                (stateUpper === 'COMMENTED' || stateUpper === 'COMMENT')
+              );
+            });
+            if (shaCommentReviews.length > 0) {
+              const flatInline = [];
+              for (const r of shaCommentReviews) {
+                if (r.id == null) {
+                  continue;
+                }
+                try {
+                  const inline = await getPrReviewComments(repoInfo.root, st.prNumber, r.id);
+                  if (Array.isArray(inline) && inline.length > 0) {
+                    flatInline.push(...inline);
+                  }
+                } catch {
+                  // Ignore per-review inline fetch failures; body-only decision stands.
+                }
+              }
+              if (flatInline.some((c) => String(c?.body || '').trim())) {
+                decision = evaluateReviewState({
+                  headSha: cur?.headSha || st.headSha,
+                  reviews,
+                  workflowRuns: runs,
+                  workflowEnabled,
+                  triggeredReviewSha: cur?.triggeredReviewSha ?? st.triggeredReviewSha,
+                  sincePushMs,
+                  commentRounds: cur?.commentRounds || 0,
+                  maxCommentRounds,
+                  inlineComments: flatInline,
+                });
+              }
+            }
+          } catch {
+            // Keep the body-only decision on inline fetch failure.
+          }
+        }
+
+        if (decision.action === 'done' || decision.action === 'ready_to_merge') {
           // awaiting_review -> ready_to_merge requires: non-draft (unless
           // --keep-draft), completed AI review with no CHANGES_REQUESTED, and
           // required CI checks passing (when --wait-ci).
@@ -3136,6 +3487,9 @@ export async function runOrchestrator({
         } else if (decision.action === 'request_changes') {
           log('warn', pr.id, `Changes requested on PR #${st.prNumber}: ${decision.reason}`);
           await startFixFlow(pr, decision.blockingReviews);
+        } else if (decision.action === 'comment_triage') {
+          log('info', pr.id, `Non-blocking comments on PR #${st.prNumber}: ${decision.reason}`);
+          await startCommentTriageFlow(pr, decision.commentReviews || []);
         } else if (decision.action === 'blocked') {
           await markBlocked(pr.id, decision.reason);
         } else {

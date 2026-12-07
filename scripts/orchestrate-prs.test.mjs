@@ -12,6 +12,7 @@ import {
   AsyncMutex,
   StateStore,
   acquirePidLock,
+  buildCommentTriagePrompt,
   buildFixPrompt,
   buildImplementPrompt,
   buildOpenCodeArgs,
@@ -31,6 +32,7 @@ import {
   getReadyPrs,
   isProcessAlive,
   normalizeExitResult,
+  normalizeInlineCommentsForDecision,
   readExitFile,
   resolvePrModel,
   loadPlanSlices,
@@ -561,16 +563,16 @@ describe('OPENCODE_CONFIG_CONTENT & CLI args generation', () => {
 });
 
 describe('Review verdict & debounce handling', () => {
-  it('marks PR done on APPROVE or authorized COMMENT, and ignores premature unrelated COMMENTED while workflowEnabled', () => {
+  it('marks PR ready_to_merge on APPROVE or exhausted COMMENT, and ignores premature unrelated COMMENTED while workflowEnabled', () => {
     const approved = evaluateReviewState({
       headSha: 'abc1234',
       reviews: [{ commit_id: 'abc1234', state: 'APPROVED', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' }],
       workflowRuns: [],
     });
-    assert.equal(approved.action, 'done');
+    assert.equal(approved.action, 'ready_to_merge');
     assert.equal(approved.verdict, 'APPROVE');
 
-    // Unrelated human COMMENTED review while workflowEnabled & no completed run -> must NOT mark done
+    // Unrelated human COMMENTED review while workflowEnabled & no completed run -> must NOT mark ready
     const prematureComment = evaluateReviewState({
       headSha: 'abc1234',
       reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit: typo?', submitted_at: '2026-01-01T00:01:00Z' }],
@@ -580,25 +582,49 @@ describe('Review verdict & debounce handling', () => {
     });
     assert.equal(prematureComment.action, 'wait');
 
-    // Same COMMENTED review once review workflow completed with success -> done
+    // Same COMMENTED review once review workflow completed with success -> comment_triage (one extra pass)
     const afterSuccess = evaluateReviewState({
       headSha: 'abc1234',
       reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit', submitted_at: '2026-01-01T00:01:00Z' }],
       workflowRuns: [{ headSha: 'abc1234', status: 'completed', conclusion: 'success' }],
       workflowEnabled: true,
     });
-    assert.equal(afterSuccess.action, 'done');
-    assert.equal(afterSuccess.verdict, 'COMMENT');
+    assert.equal(afterSuccess.action, 'comment_triage');
+    assert.ok(Array.isArray(afterSuccess.commentReviews));
+    assert.equal(afterSuccess.commentReviews.length, 1);
 
-    // Automated review marker/actor COMMENTED review -> done immediately
+    // Same COMMENTED review once rounds are exhausted -> ready_to_merge COMMENT
+    const afterSuccessExhausted = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'teammate' }, body: 'nit', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [{ headSha: 'abc1234', status: 'completed', conclusion: 'success' }],
+      workflowEnabled: true,
+      commentRounds: 1,
+      maxCommentRounds: 1,
+    });
+    assert.equal(afterSuccessExhausted.action, 'ready_to_merge');
+    assert.equal(afterSuccessExhausted.verdict, 'COMMENT');
+
+    // Automated review marker/actor COMMENTED review -> comment_triage when rounds remain
     const automatedComment = evaluateReviewState({
       headSha: 'abc1234',
       reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'github-actions[bot]' }, body: 'Review verdict: COMMENT', submitted_at: '2026-01-01T00:01:00Z' }],
       workflowRuns: [],
       workflowEnabled: true,
     });
-    assert.equal(automatedComment.action, 'done');
-    assert.equal(automatedComment.verdict, 'COMMENT');
+    assert.equal(automatedComment.action, 'comment_triage');
+
+    // Automated COMMENT with exhausted rounds -> ready_to_merge COMMENT
+    const automatedExhausted = evaluateReviewState({
+      headSha: 'abc1234',
+      reviews: [{ commit_id: 'abc1234', state: 'COMMENTED', user: { login: 'github-actions[bot]' }, body: 'Review verdict: COMMENT', submitted_at: '2026-01-01T00:01:00Z' }],
+      workflowRuns: [],
+      workflowEnabled: true,
+      commentRounds: 1,
+      maxCommentRounds: 1,
+    });
+    assert.equal(automatedExhausted.action, 'ready_to_merge');
+    assert.equal(automatedExhausted.verdict, 'COMMENT');
   });
 
   it('parses multi-page --paginate --slurp JSON and builds --ref workflow dispatch args', () => {
@@ -644,7 +670,7 @@ describe('Review verdict & debounce handling', () => {
         { commit_id: 'abc1234', state: 'APPROVED', body: 'LGTM', user: { login: 'bot' }, submitted_at: '2026-01-01T00:02:00Z' },
       ],
     });
-    assert.equal(superseded.action, 'done');
+    assert.equal(superseded.action, 'ready_to_merge');
     assert.equal(superseded.verdict, 'APPROVE');
   });
 
@@ -710,7 +736,7 @@ describe('Review verdict & debounce handling', () => {
       workflowRuns: [],
       workflowEnabled: false,
     });
-    assert.equal(approved.action, 'done');
+    assert.equal(approved.action, 'ready_to_merge');
 
     const dir = await makeTempDir();
     try {
@@ -3959,6 +3985,387 @@ describe('Ephemeral per-worker XDG_DATA_HOME', () => {
       });
     } finally {
       await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Non-blocking COMMENT triage (--max-comment-rounds)', () => {
+  it('parses --max-comment-rounds (default 1; 0 disables; rejects invalid)', () => {
+    const base = ['--slug', 's', '--plan', './plan.md', '--dag', './dag.json'];
+    assert.equal(parseCliArgs(base).maxCommentRounds, 1);
+    assert.equal(parseCliArgs([...base, '--max-comment-rounds', '0']).maxCommentRounds, 0);
+    assert.equal(parseCliArgs([...base, '--max-comment-rounds', '3']).maxCommentRounds, 3);
+    assert.throws(() => parseCliArgs([...base, '--max-comment-rounds=-1']), /Invalid --max-comment-rounds/i);
+    assert.throws(() => parseCliArgs([...base, '--max-comment-rounds', 'abc']), /Invalid --max-comment-rounds/i);
+    assert.throws(() => parseCliArgs([...base, '--max-comment-rounds', '1.5']), /Invalid --max-comment-rounds/i);
+  });
+
+  it('tracks commentRounds: 0 on init, defaults 0 on legacy resume, and resets to 0 on --retry-blocked', () => {
+    const dag = validateDag([{ id: 'pr-1', branch: 'b1', dependsOn: [] }]);
+    const fresh = reconcileStateOnResume(null, dag, { slug: 's', repo: 'demo' });
+    assert.equal(fresh.prs['pr-1'].commentRounds, 0);
+
+    const legacy = {
+      version: 1,
+      slug: 's',
+      repo: 'demo',
+      prs: {
+        'pr-1': { id: 'pr-1', branch: 'b1', dependsOn: [], status: 'awaiting_review', prNumber: 10, headSha: 'aaa', reviewRounds: 2 },
+      },
+    };
+    const resumed = reconcileStateOnResume(legacy, dag, { slug: 's', repo: 'demo' });
+    assert.equal(resumed.prs['pr-1'].commentRounds, 0);
+
+    const blocked = {
+      version: 1,
+      slug: 's',
+      repo: 'demo',
+      prs: {
+        'pr-1': { id: 'pr-1', branch: 'b1', dependsOn: [], status: 'blocked', prNumber: 10, headSha: 'aaa', reviewRounds: 2, commentRounds: 1, rebaseRounds: 1, lastError: 'x' },
+      },
+    };
+    const retried = reconcileStateOnResume(blocked, dag, { slug: 's', repo: 'demo', retryBlocked: true });
+    assert.equal(retried.prs['pr-1'].commentRounds, 0);
+    assert.equal(retried.prs['pr-1'].reviewRounds, 0);
+    assert.equal(retried.prs['pr-1'].status, 'pending');
+  });
+
+  it('explicit APPROVED review skips comment_triage and goes straight to ready_to_merge', () => {
+    const approved = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [
+        { commit_id: 'sha-1', state: 'COMMENTED', body: 'nit: typo', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+        { commit_id: 'sha-1', state: 'APPROVED', body: 'LGTM', user: { login: 'other' }, submitted_at: '2026-01-01T00:02:00Z' },
+      ],
+      workflowRuns: [],
+      workflowEnabled: false,
+      commentRounds: 0,
+      maxCommentRounds: 1,
+    });
+    assert.equal(approved.action, 'ready_to_merge');
+    assert.equal(approved.verdict, 'APPROVE');
+    assert.equal(approved.action === 'comment_triage', false);
+  });
+
+  it('COMMENT review with findings triggers comment_triage once (commentRounds 0 -> 1)', () => {
+    const triage = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [
+        { commit_id: 'sha-1', id: 11, state: 'COMMENTED', body: 'Consider handling edge case', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+      ],
+      workflowRuns: [],
+      workflowEnabled: false,
+      commentRounds: 0,
+      maxCommentRounds: 1,
+    });
+    assert.equal(triage.action, 'comment_triage');
+    assert.equal(triage.commentReviews.length, 1);
+
+    const exhausted = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [
+        { commit_id: 'sha-1', id: 11, state: 'COMMENTED', body: 'Consider handling edge case', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+      ],
+      workflowRuns: [],
+      workflowEnabled: false,
+      commentRounds: 1,
+      maxCommentRounds: 1,
+    });
+    assert.equal(exhausted.action, 'ready_to_merge');
+    assert.equal(exhausted.verdict, 'COMMENT');
+
+    const disabled = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [
+        { commit_id: 'sha-1', id: 11, state: 'COMMENTED', body: 'Consider handling edge case', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+      ],
+      workflowRuns: [],
+      workflowEnabled: false,
+      commentRounds: 0,
+      maxCommentRounds: 0,
+    });
+    assert.equal(disabled.action, 'ready_to_merge');
+    assert.equal(disabled.verdict, 'COMMENT');
+  });
+
+  it('COMMENT with empty body but inline findings still triggers comment_triage', () => {
+    const triage = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [
+        { commit_id: 'sha-1', id: 21, state: 'COMMENTED', body: '', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+      ],
+      workflowRuns: [],
+      workflowEnabled: false,
+      commentRounds: 0,
+      maxCommentRounds: 1,
+      inlineComments: [{ path: 'src/a.js', line: 3, body: 'inline nit' }],
+    });
+    assert.equal(triage.action, 'comment_triage');
+
+    const empty = evaluateReviewState({
+      headSha: 'sha-1',
+      reviews: [
+        { commit_id: 'sha-1', id: 21, state: 'COMMENTED', body: '  ', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+      ],
+      workflowRuns: [],
+      workflowEnabled: false,
+      commentRounds: 0,
+      maxCommentRounds: 1,
+      inlineComments: [],
+    });
+    assert.equal(empty.action, 'ready_to_merge');
+    assert.equal(empty.verdict, 'COMMENT');
+  });
+
+  it('builds a non-blocking comment-triage prompt (objective review; no-op on pure nits)', () => {
+    const prompt = buildCommentTriagePrompt({
+      pr: { id: 'pr-1', branch: 'feat/1' },
+      prNumber: 42,
+      reviewBody: 'nit: rename variable',
+      prDiff: '+const x = 1;',
+      ownNotePath: '/state/notes/pr-1.md',
+      round: 1,
+      maxRounds: 1,
+    });
+    assert.match(prompt, /PR #42/);
+    assert.match(prompt, /non-blocking/i);
+    assert.match(prompt, /Review each non-blocking finding objectively/);
+    assert.match(prompt, /pure nits, stylistic preferences, or false positives/);
+    assert.match(prompt, /make NO code changes/);
+    assert.match(prompt, /\+const x = 1;/);
+  });
+
+  it('triage worker that pushes a new commit returns PR to awaiting_review (then ready on APPROVE)', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'triage-push', repo: 'demo' }),
+      );
+
+      let sha = 'sha-1';
+      let triageCalls = 0;
+      const prompts = [];
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'triage-push',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxCommentRounds: 1,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prompt }) => {
+            prompts.push(prompt);
+            if (prompt.includes('comment-triage')) {
+              triageCalls += 1;
+              sha = 'sha-2';
+            }
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 61, headRefOid: sha, isDraft: false }),
+          fetchPrReviews: async () => {
+            if (sha === 'sha-1') {
+              return [
+                { id: 611, commit_id: 'sha-1', state: 'COMMENTED', body: 'Consider null check', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+              ];
+            }
+            return [
+              { id: 612, commit_id: 'sha-2', state: 'APPROVED', body: 'LGTM', user: { login: 'bot' }, submitted_at: '2026-01-01T00:02:00Z' },
+            ];
+          },
+          fetchPrReviewComments: async () => [],
+          fetchPrDiff: async () => '+fix\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.equal(triageCalls, 1);
+      assert.equal(state.prs['pr-1'].commentRounds, 1);
+      assert.equal(state.prs['pr-1'].reviewRounds, 0);
+      assert.equal(state.prs['pr-1'].headSha, 'sha-2');
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+      assert.ok(prompts.some((p) => p.includes('comment-triage')));
+      assert.ok(prompts.some((p) => p.includes('Consider null check')));
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('triage worker with no new commit exits 0 and advances straight to ready_to_merge (never blocked)', async () => {
+    const dir = await makeTempDir();
+    try {
+      const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+      const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+      const stateDir = path.join(dir, 'state');
+      const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+      await stateStore.saveInitial(
+        reconcileStateOnResume(null, dag, { slug: 'triage-noop', repo: 'demo' }),
+      );
+
+      let triageCalls = 0;
+      const { state } = await runOrchestrator({
+        opts: {
+          slug: 'triage-noop',
+          concurrency: 1,
+          maxReviewRounds: 2,
+          maxCommentRounds: 1,
+          pollIntervalSec: 0.01,
+          maxSteps: 0,
+          maxFixSteps: 0,
+          timeoutSec: 30,
+          workflow: 'none',
+          worktreeRoot: path.join(dir, 'wt'),
+          model: '',
+          effort: '',
+          keepDraft: false,
+          until: 'ready_to_merge',
+          waitCi: true,
+        },
+        dag,
+        planSlices: slices,
+        repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+        stateDir,
+        stateStore,
+        gitMutex: new AsyncMutex(),
+        log: () => {},
+        deps: {
+          disableSignalHandlers: true,
+          prepareWorktree: async () => ({
+            worktreePath: path.join(dir, 'wt', 'pr-1'),
+            baseBranch: 'main',
+            baseRef: 'origin/main',
+            existed: false,
+          }),
+          runOpenCodeWorker: async ({ prompt }) => {
+            if (prompt.includes('comment-triage')) {
+              triageCalls += 1;
+            }
+            // No SHA change: pure nits, no code changes.
+            return { code: 0, signal: null, timedOut: false, error: null };
+          },
+          hasWorktreeConflicts: async () => false,
+          fetchPrInfo: async () => ({ number: 62, headRefOid: 'sha-1', isDraft: false }),
+          fetchPrReviews: async () => [
+            { id: 621, commit_id: 'sha-1', state: 'COMMENTED', body: 'nit: rename var', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+          ],
+          fetchPrReviewComments: async () => [],
+          fetchPrDiff: async () => '+x\n',
+          fetchPrChecks: async () => [],
+          fetchPrMergeState: async () => 'OPEN',
+          markPrReady: async () => {},
+        },
+      });
+
+      assert.equal(triageCalls, 1);
+      assert.equal(state.prs['pr-1'].commentRounds, 1);
+      assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('second COMMENT after commentRounds >= max (or --max-comment-rounds 0) goes straight to ready_to_merge without looping', async () => {
+    for (const maxCommentRounds of [1, 0]) {
+      const dir = await makeTempDir();
+      try {
+        const dag = validateDag([{ id: 'pr-1', branch: 'feat/1', dependsOn: [] }]);
+        const { slices } = extractPlanSectionsFromMarkdown('# Plan\n\n## pr-1\nWork.\n', ['pr-1']);
+        const stateDir = path.join(dir, 'state');
+        const stateStore = new StateStore(path.join(stateDir, 'state.json'));
+        const initial = reconcileStateOnResume(null, dag, { slug: `triage-exhausted-${maxCommentRounds}`, repo: 'demo' });
+        if (maxCommentRounds === 1) {
+          initial.prs['pr-1'].commentRounds = 1;
+        }
+        await stateStore.saveInitial(initial);
+
+        let workerCalls = 0;
+        const { state } = await runOrchestrator({
+          opts: {
+            slug: `triage-exhausted-${maxCommentRounds}`,
+            concurrency: 1,
+            maxReviewRounds: 2,
+            maxCommentRounds,
+            pollIntervalSec: 0.01,
+            maxSteps: 0,
+            maxFixSteps: 0,
+            timeoutSec: 30,
+            workflow: 'none',
+            worktreeRoot: path.join(dir, 'wt'),
+            model: '',
+            effort: '',
+            keepDraft: false,
+            until: 'ready_to_merge',
+            waitCi: true,
+          },
+          dag,
+          planSlices: slices,
+          repoInfo: { root: dir, name: 'demo', isGitRepo: true },
+          stateDir,
+          stateStore,
+          gitMutex: new AsyncMutex(),
+          log: () => {},
+          deps: {
+            disableSignalHandlers: true,
+            prepareWorktree: async () => ({
+              worktreePath: path.join(dir, 'wt', 'pr-1'),
+              baseBranch: 'main',
+              baseRef: 'origin/main',
+              existed: false,
+            }),
+            runOpenCodeWorker: async () => {
+              workerCalls += 1;
+              return { code: 0, signal: null, timedOut: false, error: null };
+            },
+            hasWorktreeConflicts: async () => false,
+            fetchPrInfo: async () => ({ number: 63, headRefOid: 'sha-1', isDraft: false }),
+            fetchPrReviews: async () => [
+              { id: 631, commit_id: 'sha-1', state: 'COMMENTED', body: 'another nit', user: { login: 'bot' }, submitted_at: '2026-01-01T00:01:00Z' },
+            ],
+            fetchPrReviewComments: async () => [],
+            fetchPrDiff: async () => '+x\n',
+            fetchPrChecks: async () => [],
+            fetchPrMergeState: async () => 'OPEN',
+            markPrReady: async () => {},
+          },
+        });
+
+        assert.equal(workerCalls, 1, `maxCommentRounds=${maxCommentRounds}: only the implement worker should run`);
+        assert.equal(state.prs['pr-1'].status, 'ready_to_merge');
+        assert.equal(state.prs['pr-1'].commentRounds, maxCommentRounds === 1 ? 1 : 0);
+      } finally {
+        await fsp.rm(dir, { recursive: true, force: true });
+      }
     }
   });
 });
