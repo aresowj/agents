@@ -32,7 +32,7 @@ These rules apply to any harness that drives `opencode run`: Codex, Claude Code,
 - Do not pass `--dir` to `opencode run`. The wrapper changes into the worktree itself.
 - Keep the DeepSeek key in `DEEPSEEK_API_KEY` or `opencode auth login`, never in a repository.
 - Model chain, in order. Move to the next tier only when the current one fails to run (rate limit, exhausted quota, auth error, unavailable model):
-  1. `opencode/deepseek-v4.1-flash-free`
+  1. `opencode/muse-ember-1.1-free`
   2. `opencode-go/deepseek-v4.1-flash`
   3. `deepseek/deepseek-flash`
   4. A Claude subagent: `routine-implementer` (see `claude.md`).
