@@ -30,7 +30,7 @@ Other agents keep their own `model`. If they have none, the default is Sonnet vi
 
 - Keep architecture, debugging, and edits to three files or fewer in the primary agent. A warm cache makes that cheaper than a subagent.
 - Use a Haiku subagent as a read-only firewall for repo-wide searches, symbol and dependency tracing, log grepping, and unfamiliar directories. Tell it to return only relevant file paths, line ranges, and a 3–5 bullet summary, never raw file dumps.
-- For bounded implementation, use the worker path in `AGENTS.md`. If its fallback chain reaches Claude, use `routine-implementer` as the table above says.
+- For bounded implementation, first ask the user whether to use Claude models or third-party models (see Delegation in `AGENTS.md`), unless they already said. Claude models: an Agent-tool subagent (`routine-implementer`, or `general-purpose`), with `model` per the table above. Third-party models: the worker path in `AGENTS.md`; if its fallback chain reaches Claude, use `routine-implementer` as the table above says.
 - Give a subagent implementation work only after the plan and interfaces are fixed.
 - If a subagent's output fails verification once, take over on the primary agent instead of looping.
 

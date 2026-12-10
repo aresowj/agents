@@ -15,6 +15,7 @@ Rules that hold in every repository and every harness. The installer in the agen
 
 - Keep these in the primary agent: architecture, root-cause debugging, and edits to three files or fewer, or to files already in context. Direct work in a warm context is cheaper than a handoff.
 - Hand bounded, fully specified implementation to a worker. The handoff names exact file paths, function signatures, constraints, acceptance criteria, and the verification command.
+- Before delegating, ask the user which model family to use, unless their request already names one: the harness's own models (its native subagents), or third-party models (a headless OpenCode worker started with `run-worker`, below). Never pick either path silently.
 - Never delegate an ambiguous spec or open-ended debugging.
 - Run implementation and review one after another, never in parallel.
 - Before handing off or merging code, run a read-only review (the `reviewer` agent, where available) with the exact diff, the requirements, and the verification evidence. Keep fixes and the final call in the primary agent.
