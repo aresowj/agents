@@ -10,7 +10,7 @@
 #       worker=<log-name> exit=<code> model=<model> log=<path>
 #
 # Model fallback (tried in order, see OPENCODE_WORKER_MODELS):
-#   1. opencode/deepseek-v4.1-flash-free   OpenCode free tier
+#   1. opencode/muse-ember-1.1-free        OpenCode free tier
 #   2. opencode-go/deepseek-v4.1-flash     OpenCode Go subscription
 #   3. deepseek/deepseek-flash             DeepSeek API direct (DEEPSEEK_API_KEY
 #                                          or `opencode auth login`)
@@ -66,7 +66,7 @@ LOG_DIR=${LOG_DIR%/}
 mkdir -p "$LOG_DIR" || die "cannot create log directory: $LOG_DIR"
 LOG_FILE="$LOG_DIR/opencode-${LOG_NAME}.log"
 
-DEFAULT_MODELS="opencode/deepseek-v4.1-flash-free opencode-go/deepseek-v4.1-flash deepseek/deepseek-flash"
+DEFAULT_MODELS="opencode/muse-ember-1.1-free opencode-go/deepseek-v4.1-flash deepseek/deepseek-flash"
 if [ -n "${OPENCODE_WORKER_MODEL:-}" ]; then
   MODELS=$OPENCODE_WORKER_MODEL
 else
