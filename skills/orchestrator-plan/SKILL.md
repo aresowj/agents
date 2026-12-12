@@ -66,12 +66,12 @@ node scripts/orchestrate-prs.mjs \
 Fix any DAG or section-extraction errors until `--dry-run` exits `0`, then output the ready-to-run `tmux` command:
 ```bash
 tmux new -d -s <slug> '
-  node scripts/orchestrate-prs.mjs \
+  node ~/agents/scripts/orchestrate-prs.mjs \
     --slug <slug> \
     --model <provider/model> \
     --max-steps 0 \
     --concurrency 2 \
-    --until ready_to_merge \
+    --auto-merge \
     2>&1 | tee -a ~/.local/state/pr-orchestrator/<repo>/<slug>/orchestrator.log
 '
 ```
