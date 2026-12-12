@@ -54,8 +54,11 @@ Keep tool output small. Never dump raw logs, lockfiles, or unscoped diffs into c
 - Cap noisy commands with `head` or `tail`. If you must query a large output repeatedly, write it to a file and search that file.
 - When switching subtasks or after a long debugging loop, summarize the modified files, decisions, and open TODOs before continuing.
 
-## Pull request review follow-up
+## Pull requests and review follow-up
 
+- Always open PRs directly as ready for review (never `--draft`), once local verification is green, everything is committed and pushed, and no more commits are expected for the first review round.
+- Iterate with AI review on the PR: fix findings on the same branch and push to re-run review.
+- Merge the PR once CI is green, there are no high findings, and the reviewer does not ask for more changes.
 - Run test, lint, build, and log commands through `repowise distill <cmd>`, or through the repository's compact test runner, instead of dumping raw output.
 - Report only failing test names, exact `file:line` locations, and distilled error summaries. Never paste stack traces or passing-test logs.
 - If a session already holds heavy implementation context and needs several review-fix cycles, start a fresh session instead of stacking fix loops onto the tail.

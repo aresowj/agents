@@ -91,7 +91,7 @@ For any question about this codebase, call a Repowise tool first (get_answer for
 Commit directly on `main` in the main clone and push it (`git push origin main`) once the pre-commit checks below pass. Do not create a branch, worktree, or PR unless the user asks for one; then the PR Readiness Policy below applies.
 
 ## PR Readiness Policy
-When a PR is requested, open it directly as ready for review (never `--draft`): only after the verify command is green, everything is committed and pushed, and no more commits are expected for the first round before a reviewer comes in. If the PR is not yet at that bar, keep working on the branch and do not open the PR yet.
+When a PR is requested, always open it directly as ready for review (never `--draft`): only after the verify command is green, everything is committed and pushed, and no more commits are expected for the first round before a reviewer comes in. If the PR is not yet at that bar, keep working on the branch and do not open the PR yet. Iterate with AI review on the PR, fixing findings on the same branch, and merge once checks pass, there are no high findings, and the reviewer does not ask for more changes.
 
 ## Multi-PR Orchestration Plans
 When preparing or exporting a multi-PR plan for `scripts/orchestrate-prs.mjs`, load and follow `skills/orchestrator-plan/SKILL.md` to emit `tasks/<slug>/dag.json` and `tasks/<slug>/plan.md` validated with `--dry-run`.
