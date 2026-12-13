@@ -148,4 +148,22 @@ printf '%s\n' 'Read https://example.com/docs and keep it short.' >"$PROBE"
 bash "$GUARD" "$PROBE" >/dev/null 2>&1 || fail "guard flagged ordinary prose"
 pass "the global guard catches names and paths in any letter case, and passes prose and URLs"
 
+# 13. Removed skills leave dangling links that --check flags and install prunes,
+#     while real external skill folders and valid external symlinks are preserved.
+mkdir -p "$HOME_DIR/.agents/skills/external-kept" "$SB/ext-target"
+if is_windows; then
+  MSYS2_ARG_CONV_EXCL='*' cmd /c mklink /J "$(cygpath -w "$HOME_DIR/.agents/skills/external-link")" "$(cygpath -w "$SB/ext-target")" </dev/null >/dev/null
+  MSYS2_ARG_CONV_EXCL='*' cmd /c mklink /J "$(cygpath -w "$HOME_DIR/.agents/skills/removed-skill")" "$(cygpath -w "$COPY/skills/wave-orchestrator")" </dev/null >/dev/null
+else
+  ln -s "$SB/ext-target" "$HOME_DIR/.agents/skills/external-link"
+  ln -s "$COPY/skills/removed-skill" "$HOME_DIR/.agents/skills/removed-skill"
+fi
+run --check >/dev/null 2>&1 && fail "--check missed a stale removed-skill link"
+run >/dev/null || fail "install failed while pruning stale skill link"
+[ ! -L "$HOME_DIR/.agents/skills/removed-skill" ] || fail "stale removed-skill link was not pruned"
+[ -d "$HOME_DIR/.agents/skills/external-kept" ] || fail "real external skill folder was removed"
+[ -L "$HOME_DIR/.agents/skills/external-link" ] || fail "valid external symlink was removed"
+run --check >/dev/null || fail "--check fails after pruning stale link"
+pass "stale removed skill links are pruned while external skills survive"
+
 echo "all install-agent-rules and guard tests passed"

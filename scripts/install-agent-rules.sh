@@ -204,6 +204,25 @@ sync_links() { # home-relative folder, repo-relative source folder
     make_link "$src" "$link"
     printf 'linked %s -> %s\n' "$link" "$src"
   done
+
+  if [ -d "$HOME/$dest" ]; then
+    local target
+    for link in "$HOME/$dest"/*; do
+      [ -L "$link" ] || continue
+      name=$(basename "$link")
+      [ ! -d "$REPO/$from/$name" ] || continue
+      target=$(readlink "$link" 2>/dev/null || true)
+      if [ ! -e "$link" ] || [ "${target#"$REPO/$from/"}" != "$target" ]; then
+        report "STALE" "$link"
+        if [ "$CHECK" -eq 1 ]; then
+          PROBLEMS=$((PROBLEMS + 1))
+        else
+          remove_link "$link"
+          printf 'removed stale link %s\n' "$link"
+        fi
+      fi
+    done
+  fi
 }
 
 parse_views >"$WORK/views"
