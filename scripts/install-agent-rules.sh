@@ -71,6 +71,7 @@ report() {
 # Rows of the views block in MANIFEST.md: name, method, target, sources.
 parse_views() {
   awk '
+    { sub(/\r$/, "") }
     /<!-- views:begin -->/ { on = 1; next }
     /<!-- views:end -->/ { on = 0 }
     on && NF >= 4 && $1 !~ /^(#|```)/ { print }
