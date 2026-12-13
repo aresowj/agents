@@ -1,23 +1,10 @@
 {
-  "name": "@aresowj/pi-lazy-tools",
+  "name": "agents",
   "version": "0.1.0",
+  "private": true,
   "type": "module",
-  "description": "Dynamic on-demand loading for heavyweight Pi tools.",
-  "keywords": ["pi-package", "pi-extension", "lazy-tools"],
-  "files": ["extensions"],
+  "description": "Portable agent rules, subagent prompts, skills, workflows, and MCP tools.",
   "scripts": {
-    "test": "node --experimental-strip-types --test test/lazy-tools-rules.test.mjs test/external-workers-mcp.test.mjs"
-  },
-  "pi": {
-    "extensions": ["./extensions"]
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^0.85.1",
-    "@types/node": "^24.0.0",
-    "typebox": "^1.3.7"
+    "test": "node --test test/external-workers-mcp.test.mjs"
   }
 }

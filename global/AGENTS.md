@@ -24,7 +24,7 @@ Rules that hold in every repository and every harness. The installer in the agen
 
 ## Headless OpenCode workers
 
-These rules apply to any harness that drives `opencode run`: Codex, Claude Code, Gemini CLI, or a shell script.
+These rules apply to any harness that drives `opencode run`: Claude Code, Gemini CLI, or a shell script.
 
 - Never run `opencode run` with unredirected stdout or stderr. Streaming output and TTY reads can flood the caller's context or block it.
 - Start workers with `run-worker <worktree-dir> <plan-file> <log-name>`. It detaches stdin, writes output to `${OPENCODE_WORKER_LOG_DIR:-/tmp}/opencode-<log-name>.log`, and prints one summary line.

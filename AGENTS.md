@@ -1,6 +1,6 @@
 # Agent Guidance
 
-This repository publishes as `@aresowj/pi-lazy-tools` (a Pi extension package) and maintains external skill references in `EXTERNAL_SKILLS.md`. Rules that apply in every repository live in [`global/`](global/MANIFEST.md). This file holds only what is true inside this repository.
+This repository holds portable agent rules, subagent definitions, skills, OpenChamber workflows, and MCP tools, and maintains external skill references in `EXTERNAL_SKILLS.md`. Rules that apply in every repository live in [`global/`](global/MANIFEST.md). This file holds only what is true inside this repository.
 
 ## Starting new work
 
@@ -16,16 +16,14 @@ git -C ~/agents pull --ff-only origin main
 - `scripts/install-agent-rules.sh` — writes those views into each harness's home directory; `--check` reports drift. `scripts/test-install-agent-rules.sh` tests it in a sandbox home.
 - `scripts/check-global-rules.sh` — pre-commit guard that keeps `global/` free of machine names, user names, and absolute paths.
 - `scripts/install-worker-link.sh`, `scripts/run-worker.sh` — the headless worker wrapper and its PATH link.
-- `agents/` — subagent definitions. Each has `<name>.toml` for Codex and `<name>.md` for Claude Code.
+- `agents/` — Claude Code subagent definitions (`<name>.md`).
 - `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`, `orchestrator-plan`, `external-worker`).
 - `antigravity/` — Antigravity custom subagent definitions (`agents/<name>/agent.md`, linked into `~/.gemini/config/agents/`) and example MCP config. See [`antigravity/README.md`](antigravity/README.md).
 - `mcp/external-workers/` — zero-dependency Stdio MCP server exposing `ask_external_model` and `run_opencode_worker`.
 - `workflows/` — reusable OpenChamber `openchamber_workflow` scripts (see `workflows/README.md`). Copy one into `<repo>/.openchamber/workflows/` (or via `workflow.save`) and start it from the Workflows panel.
 - `claude/` — Claude Code user settings mirrored from `~/.claude/settings.json`, including the default subagent model.
-- `extensions/lazy-tools/` — Pi extension (Node.js, TypeScript). Defers heavyweight tool groups behind `search_tools` to keep system prompts small. Its rules module is covered by `npm test`.
 - `opencode/` — user-scope OpenCode config: the Repowise MCP entry. See [`opencode/README.md`](opencode/README.md).
 - `docs/cursor-worker-daemon.md` — macOS launchd setup for `agent worker`. The `scripts/cursor-worker/` scripts it describes are not tracked in this repository.
-- `.pi/` — Pi environment config (packages list, settings, auth). See `README.md` for Pi setup.
 - `EXTERNAL_SKILLS.md` — registry of external skills with restore and validation instructions.
 - CI runs `pre-commit` hooks on every PR and push to `main`.
 
@@ -43,15 +41,6 @@ bash ~/agents/scripts/install-worker-link.sh           # put run-worker on PATH
 - Machine facts (hostnames, local model routing, paths) go in `~/.config/agent-rules/local.md`, which stays out of git. See [`global/MANIFEST.md`](global/MANIFEST.md).
 - Run the installer from the main clone. It refuses a linked worktree.
 - Shell scripts must keep LF line endings on Windows. `.gitattributes` sets that for every new checkout. A clone made before that change keeps CRLF copies of its `scripts/*.sh` files. If `git status` is clean there, run `git ls-files -- 'scripts/*.sh' | xargs rm -f && git checkout -- scripts/` once; the deleted files are tracked, so the checkout writes them back with LF.
-
-## Keeping agent definitions in sync
-
-Each agent in `agents/` has two definitions: `<name>.toml` for Codex and `<name>.md` for Claude Code. Keep them in sync:
-
-- Any change to one file's `name`, `description`, or instructions (the TOML `developer_instructions` and the Markdown body) must be made to the other in the same commit.
-- When adding a new agent, create both files. When removing one, remove both.
-- Models are per-harness and intentionally differ: TOML `model`/`model_reasoning_effort` use Codex models; Markdown `model:` uses Claude models. Changing one does not require changing the other.
-- Harness-specific wording may differ only where a feature does not exist in the other harness (for example, Codex `sandbox_mode` vs. Claude Code `tools:` and a read-only instruction).
 
 ## Repowise (local code index)
 
@@ -103,7 +92,6 @@ When preparing or exporting a multi-PR plan for `scripts/orchestrate-prs.mjs`, l
 Besides the generic checks in `global/AGENTS.md`, before pushing or opening a PR in this repository:
 
 1. Run `pre-commit run --all-files`. It includes the `gitleaks` and `check-global-rules` hooks.
-2. Verify `extensions/lazy-tools/index.ts` passes TypeScript when the pi dev environment is available, and run `npm test`.
-3. Check that no `.pi/auth.json` is staged.
+2. Run `npm test` and `bash scripts/test-install-agent-rules.sh`.
 
 Never use CI as the first validation pass.

@@ -1,6 +1,6 @@
 # Agent Configuration
 
-Portable Pi configuration, extensions, and reusable subagent prompts for local agent workflows.
+Portable agent rules, subagent prompts, skills, workflows, and MCP tools for local and cloud agent workflows.
 
 ## Reusable subagents
 
@@ -38,14 +38,6 @@ Run it from the main clone on each machine after pulling, and again after any ch
   it to a fix subagent in a model you pick.
 
 The installer links each skill into `~/.config/opencode/skills`, `~/.claude/skills` and `~/.agents/skills`, so `git pull` updates them. On Windows the links are directory junctions, which need no admin rights.
-
-## Pi configuration
-
-The `.pi/` directory contains settings and a package manifest for restoring a Pi environment. The root `@aresowj/pi-lazy-tools` Pi package provides the `lazy-tools` extension, which keeps heavyweight capability groups hidden until searched and activated. Install it with `pi install npm:@aresowj/pi-lazy-tools` after publishing.
-
-Configure default rules inside Pi with `/lazy-tools`: use `eager <tool-or-prefix>`, `lazy <tool-or-prefix>`, `default <tool-or-prefix>`, `show`, or `reset`. Rules persist in `~/.pi/agent/lazy-tools.json` and apply immediately.
-
-Review `.pi/auth.json` before sharing or restoring configuration. Never commit live credentials.
 
 External skills installed outside this repository are pinned in `EXTERNAL_SKILLS.md`.
 

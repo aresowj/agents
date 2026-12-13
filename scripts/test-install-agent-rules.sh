@@ -41,7 +41,7 @@ pass "install writes every view and --check agrees"
 # 2. Claude gets imports; the other harnesses get copies that match global/AGENTS.md.
 grep -q "^@.*global/AGENTS.md$" "$HOME_DIR/.claude/CLAUDE.md" || fail "Claude file lacks the AGENTS.md import"
 grep -q "^@.*global/claude.md$" "$HOME_DIR/.claude/CLAUDE.md" || fail "Claude file lacks the claude.md import"
-for f in .codex/AGENTS.md .config/opencode/AGENTS.md .gemini/GEMINI.md; do
+for f in .config/opencode/AGENTS.md .gemini/GEMINI.md; do
   tail -n +2 "$HOME_DIR/$f" | cmp -s - "$COPY/global/AGENTS.md" || fail "$f does not match global/AGENTS.md"
 done
 pass "Claude imports and generated copies match global/"
@@ -60,7 +60,7 @@ printf '## Local test marker\n' >"$HOME_DIR/.config/agent-rules/local.md"
 run --check >/dev/null 2>&1 && fail "--check passed after the overlay appeared"
 run >/dev/null || fail "install failed with an overlay"
 grep -q "local.md$" "$HOME_DIR/.claude/CLAUDE.md" || fail "overlay not imported into Claude"
-tail -n 1 "$HOME_DIR/.codex/AGENTS.md" | grep -q "Local test marker" || fail "overlay not appended to the Codex copy"
+tail -n 1 "$HOME_DIR/.config/opencode/AGENTS.md" | grep -q "Local test marker" || fail "overlay not appended to the OpenCode copy"
 run --check >/dev/null || fail "--check fails after installing the overlay"
 pass "local overlay is imported and appended"
 
@@ -84,9 +84,9 @@ else
 fi
 
 # 7. A file the script did not generate is refused; --force replaces it.
-printf 'my own rules\n' >"$HOME_DIR/.codex/AGENTS.md"
+printf 'my own rules\n' >"$HOME_DIR/.config/opencode/AGENTS.md"
 run >/dev/null 2>&1 && fail "install overwrote a file it did not generate"
-[ "$(cat "$HOME_DIR/.codex/AGENTS.md")" = "my own rules" ] || fail "foreign file was modified"
+[ "$(cat "$HOME_DIR/.config/opencode/AGENTS.md")" = "my own rules" ] || fail "foreign file was modified"
 run --force >/dev/null || fail "--force did not replace the foreign file"
 run --check >/dev/null || fail "--check fails after --force"
 pass "foreign files are refused, and --force replaces them"
@@ -130,9 +130,9 @@ pass "dangling skill link is repointed"
 
 # 11. A directory where a generated file belongs is refused, and nothing is removed.
 HOME4="$SB/home4"
-mkdir -p "$HOME4/.codex/AGENTS.md"
+mkdir -p "$HOME4/.config/opencode/AGENTS.md"
 HOME="$HOME4" bash "$COPY/scripts/install-agent-rules.sh" >/dev/null 2>&1 && fail "install replaced a directory"
-[ -d "$HOME4/.codex/AGENTS.md" ] || fail "directory was removed"
+[ -d "$HOME4/.config/opencode/AGENTS.md" ] || fail "directory was removed"
 HOME="$HOME4" bash "$COPY/scripts/install-agent-rules.sh" --check >/dev/null 2>&1 && fail "--check passed with a directory in the way"
 pass "a directory in place of a generated file is refused"
 

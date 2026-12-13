@@ -15,7 +15,6 @@ The installer writes these views into the home directory of the machine it runs 
 ```text
 # name             method  target                       sources
 claude             import  .claude/CLAUDE.md            global/AGENTS.md global/claude.md
-codex              copy    .codex/AGENTS.md             global/AGENTS.md
 opencode           copy    .config/opencode/AGENTS.md   global/AGENTS.md
 gemini             copy    .gemini/GEMINI.md            global/AGENTS.md
 claude-skills      links   .claude/skills               skills
