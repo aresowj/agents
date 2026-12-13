@@ -6,7 +6,7 @@
   "keywords": ["pi-package", "pi-extension", "lazy-tools"],
   "files": ["extensions"],
   "scripts": {
-    "test": "node --experimental-strip-types test/lazy-tools-rules.test.mjs"
+    "test": "node --experimental-strip-types --test test/lazy-tools-rules.test.mjs test/external-workers-mcp.test.mjs"
   },
   "pi": {
     "extensions": ["./extensions"]

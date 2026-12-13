@@ -17,7 +17,9 @@ git -C ~/agents pull --ff-only origin main
 - `scripts/check-global-rules.sh` — pre-commit guard that keeps `global/` free of machine names, user names, and absolute paths.
 - `scripts/install-worker-link.sh`, `scripts/run-worker.sh` — the headless worker wrapper and its PATH link.
 - `agents/` — subagent definitions. Each has `<name>.toml` for Codex and `<name>.md` for Claude Code.
-- `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`, `orchestrator-plan`).
+- `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`, `orchestrator-plan`, `external-worker`).
+- `antigravity/` — Antigravity custom subagent definitions (`agents/<name>/agent.md`, linked into `~/.gemini/config/agents/`) and example MCP config. See [`antigravity/README.md`](antigravity/README.md).
+- `mcp/external-workers/` — zero-dependency Stdio MCP server exposing `ask_external_model` and `run_opencode_worker`.
 - `workflows/` — reusable OpenChamber `openchamber_workflow` scripts (see `workflows/README.md`). Copy one into `<repo>/.openchamber/workflows/` (or via `workflow.save`) and start it from the Workflows panel.
 - `claude/` — Claude Code user settings mirrored from `~/.claude/settings.json`, including the default subagent model.
 - `extensions/lazy-tools/` — Pi extension (Node.js, TypeScript). Defers heavyweight tool groups behind `search_tools` to keep system prompts small. Its rules module is covered by `npm test`.

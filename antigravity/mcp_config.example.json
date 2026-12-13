@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "external-workers": {
+      "command": "node",
+      "args": ["/ABS/PATH/TO/agents/mcp/external-workers/server.mjs"],
+      "env": {
+        "EXTERNAL_MODEL_BASE_URL": "https://api.openai.com/v1",
+        "EXTERNAL_MODEL_API_KEY": "REPLACE_WITH_API_KEY"
+      }
+    }
+  }
+}
