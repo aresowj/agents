@@ -1,7 +1,7 @@
 ---
 name: deepseek-implementer
 description: Dispatches bounded, fully specified coding tasks to headless DeepSeek Flash workers through OpenCode (run-worker), then verifies and reports. Use for most routine implementation work when scope and acceptance criteria are clear.
-model: sonnet
+model: commandcode/deepseek/deepseek-v4.1-flash
 tools: Bash, Read, Write, Edit, Grep, Glob
 ---
 
