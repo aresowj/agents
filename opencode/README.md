@@ -1,7 +1,10 @@
 # OpenCode + Repowise
 
-Portable, user-scope configuration that gives every OpenCode session, in every
-repository on the machine, the Repowise MCP tools. Repowise indexes a
+Portable, user-scope configuration that gives every OpenCode session the
+Repowise MCP tools for sikfan-app, whatever directory the session starts in:
+the entry pins the server's `cwd` to `~/sikfan-app` (no path argument, so
+Repowise serves its working directory; `~` expands per machine, so no
+username or absolute path is pinned). Repowise indexes a
 repository locally (dependency graph, git history signals, code health, dead
 code, docs) and answers from that index instead of repeated greps.
 
@@ -15,7 +18,7 @@ in git.
 
 | File | Goes to | Purpose |
 |---|---|---|
-| [`opencode.jsonc`](opencode.jsonc) | merge into `~/.config/opencode/opencode.jsonc` | User-scope MCP entry, so every project gets the server |
+| [`opencode.jsonc`](opencode.jsonc) | merge into `~/.config/opencode/opencode.jsonc` | User-scope MCP entry; `cwd` pins the server to `~/sikfan-app` from any session directory |
 
 The `AGENTS.md` block with the `REPOWISE_DISTILL` markers is maintained in
 place. Leave the markers alone so a later `repowise agents add` updates that
@@ -33,6 +36,9 @@ repowise --version              # 0.62.0 is the version this config was written 
 #    file if there is no config yet. Then let Repowise point the entry at the
 #    local binary, so it works without PATH:
 repowise agents add --target=opencode --yes
+# `agents add`/`refresh` may rewrite command[0] to a machine-local absolute
+# binary path (fine, it is never synced) — keep the portable "cwd" pin, and
+# re-add it if a refresh drops it.
 
 # 3. Write the shared guidance into OpenCode and every other harness (see
 #    "Setup and sync" in AGENTS.md). The installer writes a generated copy of
@@ -42,8 +48,9 @@ bash ~/agents/scripts/install-agent-rules.sh
 # 4. Restart OpenCode; MCP servers load only at startup.
 ```
 
-Then once per repository, from its root (`repowise` serves whichever directory
-the session starts in, so a new clone needs its own index):
+Then once per repository, from its root (the OpenCode entry's `cwd` is pinned
+to `~/sikfan-app`; other harnesses serve whichever directory the session
+starts in, so a new clone still needs its own index):
 
 ```bash
 repowise init --yes --no-prose     # free: no model calls, builds graph + docs from code

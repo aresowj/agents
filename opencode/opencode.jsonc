@@ -1,7 +1,11 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  // User-scope Repowise MCP server: serves whichever repository the session is in.
-  // Machine-specific absolute command paths are written by:
+  // User-scope Repowise MCP server: answers for sikfan-app from any session
+  // directory. The pin is `cwd`, not a command argument: with no path,
+  // `repowise mcp` serves its working directory, and "~" expands per machine,
+  // so no username or absolute path is pinned here. Assumes the clone lives
+  // at ~/sikfan-app on every machine; point cwd elsewhere if it does not.
+  // Machine-specific absolute binary paths are written by:
   //   repowise agents add --target=opencode --yes
   // Merge the "mcp" block below into ~/.config/opencode/opencode.jsonc if that
   // file already has settings of its own.
@@ -9,6 +13,7 @@
     "repowise": {
       "type": "local",
       "command": ["repowise", "mcp", "--transport", "stdio"],
+      "cwd": "~/sikfan-app",
       "enabled": true
     }
   }
