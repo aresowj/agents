@@ -18,7 +18,7 @@ to an external model or headless OpenCode worker.
 If the `external-workers` MCP server is configured in `~/.gemini/config/mcp_config.json`:
 
 1. **For a second opinion, review, or direct generation** — call `ask_external_model`:
-   - `model`: target model ID (e.g., `gpt-5`, `deepseek-chat`, `qwen2.5-coder:32b`)
+   - `model`: target model ID (defaults to `opencode/muse-ember-1.1-free`; e.g., `gpt-5`, `deepseek-chat`, `qwen2.5-coder:32b`)
    - `prompt`: focused prompt with relevant file excerpts
    - `system_prompt` / `base_url` / `api_key_env`: optional overrides
 
@@ -26,7 +26,9 @@ If the `external-workers` MCP server is configured in `~/.gemini/config/mcp_conf
    - `worktree_dir`: path to an isolated git worktree (`git worktree add ...`)
    - `plan_file`: path to the markdown plan file
    - `log_name`: short label without slashes (e.g., `auth-fix`)
-   - `model`: optional `provider/model` override
+   - `model`: optional `provider/model` override (defaults to `opencode/muse-ember-1.1-free` first in `run-worker.sh`'s fallback chain)
+
+3. **Flash tasker fallback** — if the task is small/routine or `run_opencode_worker` exits `75` (models exhausted), the `flash` subagent can execute the bounded task directly and verify it.
 
 ## CLI Fallback (No MCP Configured)
 

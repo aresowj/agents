@@ -31,18 +31,20 @@ const SERVER_INFO = {
 
 const SUPPORTED_PROTOCOL_VERSION = "2024-11-05";
 
+export const DEFAULT_EXTERNAL_MODEL = "opencode/muse-ember-1.1-free";
+
 export const TOOLS = [
   {
     name: "ask_external_model",
     description:
-      "Send a focused prompt (with optional system instructions and context) to an external OpenAI-compatible model endpoint (OpenAI, OpenRouter, DeepSeek, Ollama, vLLM, etc.) and return its response.",
+      "Send a focused prompt (with optional system instructions and context) to an external OpenAI-compatible model endpoint (OpenAI, OpenRouter, DeepSeek, Ollama, vLLM, etc.) and return its response. Defaults to 'opencode/muse-ember-1.1-free'.",
     inputSchema: {
       type: "object",
       properties: {
         model: {
           type: "string",
           description:
-            "Model identifier expected by the target endpoint (e.g., 'gpt-5', 'deepseek-chat', 'anthropic/claude-sonnet-4.5', 'qwen2.5-coder:32b').",
+            "Model identifier expected by the target endpoint (defaults to 'opencode/muse-ember-1.1-free'; e.g., 'gpt-5', 'deepseek-chat', 'qwen2.5-coder:32b').",
         },
         prompt: {
           type: "string",
@@ -71,13 +73,13 @@ export const TOOLS = [
           description: "Optional maximum completion tokens.",
         },
       },
-      required: ["model", "prompt"],
+      required: ["prompt"],
     },
   },
   {
     name: "run_opencode_worker",
     description:
-      "Run scripts/run-worker.sh to dispatch a bounded plan file to a headless OpenCode worker (e.g., DeepSeek Flash) inside a dedicated git worktree and return the summary and diff stat.",
+      "Run scripts/run-worker.sh to dispatch a bounded plan file to a headless OpenCode worker (defaulting to 'opencode/muse-ember-1.1-free' first in the fallback chain) inside a dedicated git worktree and return the summary and diff stat.",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,7 +99,7 @@ export const TOOLS = [
         model: {
           type: "string",
           description:
-            "Optional provider/model override (sets OPENCODE_WORKER_MODEL, disabling the fallback chain).",
+            "Optional provider/model override (sets OPENCODE_WORKER_MODEL, disabling the fallback chain that starts with 'opencode/muse-ember-1.1-free').",
         },
       },
       required: ["worktree_dir", "plan_file", "log_name"],
@@ -120,7 +122,7 @@ function isLocalUrl(rawUrl) {
 
 export async function handleAskExternalModel(args, env = process.env, fetchImpl = fetch) {
   const {
-    model,
+    model: modelArg,
     prompt,
     system_prompt: systemPrompt,
     base_url: baseUrlArg,
@@ -129,9 +131,11 @@ export async function handleAskExternalModel(args, env = process.env, fetchImpl 
     max_tokens: maxTokens,
   } = args ?? {};
 
-  if (!model || typeof model !== "string") {
-    throw new Error("Missing required string argument: model");
-  }
+  const model =
+    typeof modelArg === "string" && modelArg.trim()
+      ? modelArg.trim()
+      : DEFAULT_EXTERNAL_MODEL;
+
   if (!prompt || typeof prompt !== "string") {
     throw new Error("Missing required string argument: prompt");
   }

@@ -77,6 +77,30 @@ test("ask_external_model allows localhost without API key and formats response",
   assert.match(res.content[0].text, /prompt_tokens=10/);
 });
 
+test("ask_external_model defaults model to opencode/muse-ember-1.1-free when omitted", async () => {
+  let capturedModel = "";
+  const mockFetch = async (_url, init) => {
+    capturedModel = JSON.parse(init.body).model;
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      text: async () =>
+        JSON.stringify({
+          choices: [{ message: { content: "ok" } }],
+        }),
+    };
+  };
+
+  const res = await handleAskExternalModel(
+    { prompt: "Ping", base_url: "http://127.0.0.1:11434/v1" },
+    {},
+    mockFetch,
+  );
+  assert.equal(capturedModel, "opencode/muse-ember-1.1-free");
+  assert.match(res.content[0].text, /\[model=opencode\/muse-ember-1\.1-free\]/);
+});
+
 test("run_opencode_worker invokes run-worker.sh and returns summary", async () => {
   const calls = [];
   const mockExec = async (cmd, args) => {
