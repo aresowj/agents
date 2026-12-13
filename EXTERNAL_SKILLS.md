@@ -63,6 +63,17 @@ Get-ChildItem $destination -Directory | ForEach-Object {
 }
 ```
 
+## Removed Skills
+
+Removed from the local `~/.agents/skills` set on 2026-12-13. Do not restore
+these skills as part of the shared set above:
+
+- Neon (`neondatabase/agent-skills`): `neon`, `neon-ai-gateway`, `neon-auth`,
+  `neon-functions`, `neon-object-storage`, `neon-postgres`, `neon-realtime`
+- Hugging Face: `hf-cli`, `huggingface-local-models`
+- `cavecrew` (from `JuliusBrussee/caveman`)
+- `mcp_server` (local skills directory; no `SKILL.md`)
+
 ## Maintenance Rules
 
 - Review external skill changes before updating the pinned ref.
