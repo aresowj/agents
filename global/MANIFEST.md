@@ -20,6 +20,7 @@ gemini             copy    .gemini/GEMINI.md            global/AGENTS.md
 claude-skills      links   .claude/skills               skills
 opencode-skills    links   .config/opencode/skills      skills
 agents-skills      links   .agents/skills               skills
+copilot-skills     links   .copilot/skills              skills
 antigravity-agents links   .gemini/config/agents        antigravity/agents
 ```
 <!-- views:end -->

@@ -37,7 +37,7 @@ Run it from the main clone on each machine after pulling, and again after any ch
   finding in a markdown report as it goes. It then points to the report, or hands
   it to a fix subagent in a model you pick.
 
-The installer links each skill into `~/.config/opencode/skills`, `~/.claude/skills` and `~/.agents/skills`, so `git pull` updates them. On Windows the links are directory junctions, which need no admin rights.
+The installer links each skill into `~/.config/opencode/skills`, `~/.claude/skills`, `~/.agents/skills` and `~/.copilot/skills`, so `git pull` updates them. On Windows the links are directory junctions, which need no admin rights.
 
 External skills installed outside this repository are pinned in `EXTERNAL_SKILLS.md`.
 

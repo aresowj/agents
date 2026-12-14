@@ -46,13 +46,13 @@ for f in .config/opencode/AGENTS.md .gemini/GEMINI.md; do
 done
 pass "Claude imports and generated copies match global/"
 
-# 3. Skills link into all three harness folders.
-for folder in .claude/skills .config/opencode/skills .agents/skills; do
+# 3. Skills link into all four harness folders.
+for folder in .claude/skills .config/opencode/skills .agents/skills .copilot/skills; do
   link="$HOME_DIR/$folder/wave-orchestrator"
   [ -d "$link" ] && [ "$(cd "$link" && pwd -P)" = "$(cd "$COPY/skills/wave-orchestrator" && pwd -P)" ] \
     || fail "$folder/wave-orchestrator does not link to the repo skill"
 done
-pass "skills link into all three harness folders"
+pass "skills link into all four harness folders"
 
 # 4. The local overlay is imported into Claude and appended to the copies.
 mkdir -p "$HOME_DIR/.config/agent-rules"
