@@ -18,10 +18,10 @@
 # `git status --porcelain` are unchanged. That covers rate limits, exhausted
 # quota, auth errors and unavailable models. An attempt that changed the
 # worktree is final, pass or fail, so partial work is never handed to another
-# model. The last tier (Claude Sonnet/Haiku) is the calling harness's job.
+# model. The last tier (a Claude general-purpose subagent) is the calling harness's job.
 #
 # Exit status is the final attempt's own status, except:
-#   75 every model made no progress (fall back to Claude Sonnet/Haiku)
+#   75 every model made no progress (fall back to a Claude general-purpose subagent)
 #   64 usage, 66 missing input, 127 missing opencode.
 #
 # Environment overrides:

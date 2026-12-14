@@ -20,7 +20,7 @@ Rules that hold in every repository and every harness. The installer in the agen
 - Hand bounded, fully specified implementation to a worker. The handoff names exact file paths, function signatures, constraints, acceptance criteria, and the verification command.
 - Never delegate an ambiguous spec or open-ended debugging.
 - Parallel means independent chunks at once. Run implementation and its review one after another: review a chunk only after its implementation returns, never in parallel with the work being reviewed.
-- Before handing off or merging code, run a read-only review (the `reviewer` agent, where available) with the exact diff, the requirements, and the verification evidence. Keep fixes and the final call in the primary agent.
+- Before handing off or merging code, run a read-only review (a read-only review subagent, where available) with the exact diff, the requirements, and the verification evidence. Keep fixes and the final call in the primary agent.
 - If a worker's output fails verification once, take over and fix it directly instead of looping.
 - Skip delegation when the user asks for a different workflow.
 
@@ -38,7 +38,7 @@ These rules apply to any harness that drives `opencode run`: Claude Code, Gemini
   1. `opencode/muse-ember-1.1-free`
   2. `opencode-go/deepseek-v4.1-flash`
   3. `deepseek/deepseek-flash`
-  4. A Claude subagent: `routine-implementer` (see `claude.md`).
+  4. A Claude subagent: `general-purpose` on haiku (see `claude.md`).
 - `run-worker` moves to the next tier only if the attempt left `HEAD` and `git status --porcelain` unchanged. An attempt that changed the worktree is final. Exit code 75 means every OpenCode tier made no progress; only then use tier 4. Never fall back for ordinary failures such as failing tests or an out-of-scope diff; fix those on the same chain.
 - Overrides: `OPENCODE_WORKER_MODELS` sets the chain, `OPENCODE_WORKER_MODEL` pins one model, and `OPENCODE_WORKER_LOG_DIR` sets the log folder.
 

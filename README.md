@@ -2,13 +2,13 @@
 
 Portable agent rules, subagent prompts, skills, workflows, and MCP tools for local and cloud agent workflows.
 
-## Reusable subagents
+## Custom agents
 
-The agents/ directory contains custom subagent prompts for reuse across projects.
+There are no user-defined Claude Code subagents. The one custom agent is `external-worker` for Antigravity, under `antigravity/agents/`.
 
 ## Claude Code configuration
 
-`claude/settings.json` mirrors `~/.claude/settings.json`, including `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` as the default for subagents without their own model. Restore it by copying it to `~/.claude/settings.json`.
+`claude/settings.json` mirrors `~/.claude/settings.json`. Restore it by copying it to `~/.claude/settings.json`.
 
 Per-agent model routing (Plan on Opus; general-purpose and claude on Sonnet; Explore, web-fetch, claude-code-guide and statusline-setup on Haiku) lives in [`global/claude.md`](global/claude.md). The installer imports it into `~/.claude/CLAUDE.md`.
 
