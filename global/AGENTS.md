@@ -13,11 +13,13 @@ Rules that hold in every repository and every harness. The installer in the agen
 
 ## Delegation
 
-- Keep these in the primary agent: architecture, root-cause debugging, and edits to three files or fewer, or to files already in context. Direct work in a warm context is cheaper than a handoff.
+- Parallelize by default: split work into independent, bounded chunks and delegate them to subagents concurrently, while the lead does dependent or coordination work itself. Run chunks sequentially only when there is a real dependency between them.
+- Judge efficiency for each chunk before delegating: delegate only when the expected saving in wall-clock time outweighs the handoff cost — brief-writing, context transfer, subagent startup, duplicate reading, and verification or rework. If delegation would likely cost more time or tokens (money) than doing it directly — small or trivial tasks, edits to three files or fewer, files already in the lead's warm context, or tightly sequential work — do the work yourself.
+- Default delegated work to a flash-tier tasker: the harness's cheapest, fastest capable subagent model (the flash/haiku/mini class; for headless workers, the flash-first `run-worker` chain below). Use another model or family only when the user asks for one; do not ask on every delegation just to pick a family, and do not silently pick a stronger tier. If the lead model is already flash-tier, let subagents inherit the lead's model and settings instead of specifying a different one.
+- Keep architecture, root-cause debugging, and the final call in the lead agent; direct work in a warm context is cheaper than a handoff there.
 - Hand bounded, fully specified implementation to a worker. The handoff names exact file paths, function signatures, constraints, acceptance criteria, and the verification command.
-- Before delegating, ask the user which model family to use, unless their request already names one: the harness's own models (its native subagents), or third-party models (a headless OpenCode worker started with `run-worker`, below). Never pick either path silently.
 - Never delegate an ambiguous spec or open-ended debugging.
-- Run implementation and review one after another, never in parallel.
+- Parallel means independent chunks at once. Run implementation and its review one after another: review a chunk only after its implementation returns, never in parallel with the work being reviewed.
 - Before handing off or merging code, run a read-only review (the `reviewer` agent, where available) with the exact diff, the requirements, and the verification evidence. Keep fixes and the final call in the primary agent.
 - If a worker's output fails verification once, take over and fix it directly instead of looping.
 - Skip delegation when the user asks for a different workflow.
