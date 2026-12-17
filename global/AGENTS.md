@@ -58,6 +58,7 @@ Keep tool output small. Never dump raw logs, lockfiles, or unscoped diffs into c
 
 ## Pull requests and review follow-up
 
+- When opening a PR, include the full provider/model name of the agent that opened it (for example `provider/model`), plus its reasoning effort when the harness exposes one.
 - Always open PRs directly as ready for review (never `--draft`), once local verification is green, everything is committed and pushed, and no more commits are expected for the first review round.
 - Iterate with AI review on the PR: fix findings on the same branch and push to re-run review.
 - Merge the PR once CI is green, there are no high findings, and the reviewer does not ask for more changes.
