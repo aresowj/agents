@@ -56,6 +56,12 @@ Keep tool output small. Never dump raw logs, lockfiles, or unscoped diffs into c
 - Cap noisy commands with `head` or `tail`. If you must query a large output repeatedly, write it to a file and search that file.
 - When switching subtasks or after a long debugging loop, summarize the modified files, decisions, and open TODOs before continuing.
 
+## Repository navigation maps
+
+- If a repository ships a generated navigation map or index (for example `REPO_MAP.md` or `docs/decisions-index.md`), use it selectively for orientation and overview questions: routes to features, routes to handlers, shared modules, and area/file-count summary tables.
+- Read only the relevant section of a map; search large index files with `rg` instead of reading them end to end.
+- Skip the map for targeted file, symbol, or line lookups; a direct search and read is usually cheaper than loading the whole map.
+
 ## Pull requests and review follow-up
 
 - When opening a PR, include the full provider/model name of the agent that opened it (for example `provider/model`), plus its reasoning effort when the harness exposes one.
