@@ -30,6 +30,8 @@ Run it from the main clone on each machine after pulling, and again after any ch
 - `wave-orchestrator` — executes a `plans/*.md` backlog in dependency-ordered
   parallel waves: one worktree per plan, `run-worker` for execution, verification
   before each merge, and a live `plans/STATUS.md` schedule.
+- `minao` — runs independent Minao code reviews, verifies findings against the
+  code, and reports or fixes them when authorized.
 - `platform-bugbash` — multi-round bugbash of an app on Android emulators, iOS
   simulators or web browsers: sets up the toolchain and a Podman backend, asks
   which platform to test and whether findings should be fixed, walks every screen

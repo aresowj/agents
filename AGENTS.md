@@ -17,7 +17,7 @@ git -C ~/agents pull --ff-only origin main
 - `scripts/check-global-rules.sh` — pre-commit guard that keeps `global/` free of machine names, user names, and absolute paths.
 - `scripts/install-worker-link.sh`, `scripts/run-worker.sh` — the headless worker wrapper and its PATH link.
 - `agents/` — Claude Code subagent definitions (`<name>.md`).
-- `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`, `orchestrator-plan`, `external-worker`).
+- `skills/` — skills the installer links into each harness (`wave-orchestrator`, `platform-bugbash`, `orchestrator-plan`, `external-worker`, `minao`).
 - `antigravity/` — Antigravity custom subagent definitions (`agents/<name>/agent.md`, linked into `~/.gemini/config/agents/`) and example MCP config. See [`antigravity/README.md`](antigravity/README.md).
 - `mcp/external-workers/` — zero-dependency Stdio MCP server exposing `ask_external_model` and `run_opencode_worker`.
 - `workflows/` — reusable OpenChamber `openchamber_workflow` scripts (see `workflows/README.md`). Copy one into `<repo>/.openchamber/workflows/` (or via `workflow.save`) and start it from the Workflows panel.
