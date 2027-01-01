@@ -1,0 +1,519 @@
+name: On-Demand PR Review
+
+# The PR number in the run name lets the debounce job find comment and dispatch runs.
+run-name: "On-Demand PR Review · PR #${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}"
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [opened, synchronize, labeled, ready_for_review, edited, closed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        required: true
+        type: string
+      provider:
+        description: "Model provider (anthropic, commandcode, deepseek, opencode, opencode-go, openrouter). Leave empty to use MINAO_PROVIDER / PR_REVIEW_PROVIDER or automatic fallback."
+        required: false
+        default: ""
+        type: string
+      model_override:
+        description: "Model name/slug override (operator only). Leave empty to use MINAO_MODEL / PR_REVIEW_MODEL or automatic fallback."
+        required: false
+        default: ""
+        type: string
+      effort_override:
+        description: "Optional effort override (workflow_dispatch / operator only)"
+        required: false
+        type: string
+      auto_fix:
+        description: "Request guarded auto-fix (--fix) on a validated same-repository PR head"
+        required: false
+        default: false
+        type: boolean
+      reviewers:
+        description: "Optional explicit human reviewers, comma-separated @user or @org/team (operator only)"
+        required: false
+        default: ""
+        type: string
+
+# Least privilege at the workflow level: read-only. Write scopes are granted
+# only to the review job below; GITHUB_TOKEN permissions are job-scoped.
+permissions:
+  contents: read
+
+jobs:
+  debounce:
+    # A synchronize run is skipped here when a review of the same head commit is
+    # already in flight or started within the window. A review of a different
+    # commit never suppresses the new commit's review.
+    name: Debounce synchronize reviews
+    if: github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.base.ref == (vars.PR_REVIEW_BASE_BRANCH || github.event.repository.default_branch) && !github.event.pull_request.draft && github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-review-debounce-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+    steps:
+      - &trusted
+        name: Create isolated bundle directory
+        id: trusted
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "dir=$(mktemp -d "${RUNNER_TEMP}/minao-trusted.XXXXXXXX")" >> "$GITHUB_OUTPUT"
+
+      - &install
+        name: Install verified Minao bundle
+        if: github.event_name != 'pull_request' || github.event.action != 'closed'
+        shell: bash
+        working-directory: ${{ steps.trusted.outputs.dir }}
+        env:
+          # Optional: only required when aresowj/minao is private. Public
+          # releases download anonymously without this token.
+          GH_TOKEN: ${{ secrets.MINAO_RELEASE_TOKEN }}
+          RELEASE_VERSION: ${{ vars.MINAO_VERSION }}
+          SHA256_AMD64: ${{ vars.MINAO_SHA256_AMD64 }}
+          SHA256_ARM64: ${{ vars.MINAO_SHA256_ARM64 }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?([+][a-zA-Z0-9.-]+)?$ ]] || { echo "Invalid MINAO_VERSION" >&2; exit 1; }
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64; expected="$SHA256_AMD64" ;;
+            ARM64) arch=arm64; expected="$SHA256_ARM64" ;;
+            *) echo "Unsupported Linux runner architecture" >&2; exit 1 ;;
+          esac
+          [[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || { echo "Missing or invalid SHA-256 pin" >&2; exit 1; }
+          archive="minao_${RELEASE_VERSION}_linux_${arch}.tar.gz"
+          if [[ -n "${GH_TOKEN:-}" ]]; then
+            gh release download "v${RELEASE_VERSION}" --repo aresowj/minao --pattern "$archive"
+          else
+            curl --fail --location --silent --show-error --retry 3 --proto '=https' --tlsv1.2 \
+              --output "$archive" \
+              "https://github.com/aresowj/minao/releases/download/v${RELEASE_VERSION}/${archive}"
+          fi
+          unset GH_TOKEN
+          printf '%s  %s\n' "$expected" "$archive" | sha256sum --check -
+          tar -xzf "$archive" --no-same-owner minao actions/claude/action.yml
+          version="$(./minao --version)"
+          [[ "$version" == "minao $RELEASE_VERSION" ]] || { echo "Release version mismatch" >&2; exit 1; }
+
+      - name: Decide whether a review for this PR is already running
+        id: decide
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          "$MINAO_BIN" ci debounce --github-output
+
+      - name: Clean up trusted reviewer
+        if: always()
+        shell: bash
+        env:
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+        run: |
+          if [[ -n "${TRUSTED_DIR:-}" ]]; then
+            rm -rf -- "$TRUSTED_DIR"
+          fi
+
+  gate:
+    # Single source for the trigger decision used by the review job's gate and
+    # concurrency group. Event values are read by the Go command as data from
+    # GITHUB_EVENT_PATH; they are never interpolated into shell code.
+    name: Decide whether this event triggers a review
+    if: >-
+      (github.event_name == 'pull_request' && github.event.action == 'closed') ||
+      (
+        (github.event.action != 'edited' || github.event.changes.base.ref.from != null) &&
+        (github.event_name != 'pull_request' || (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+        (github.event_name != 'issue_comment' || (github.event.issue.pull_request != null && github.event.issue.user.login != 'dependabot[bot]' && github.event.comment.user.type != 'Bot' && !endsWith(github.actor, '[bot]') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && startsWith(github.event.comment.body, '/review')))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      cancel_review: ${{ steps.decide.outputs.cancel_review }}
+      should_run: ${{ steps.decide.outputs.should_run }}
+      concurrency_group: ${{ steps.decide.outputs.concurrency_group }}
+    steps:
+      - *trusted
+      - *install
+
+      # The pinned CLI handles opened events, including the draft check.
+      - &retarget
+        name: Treat a base change as a newly opened PR
+        if: github.event_name == 'pull_request' && github.event.action == 'edited'
+        shell: bash
+        env:
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+        run: |
+          jq '.action = "opened"' "$GITHUB_EVENT_PATH" > "$TRUSTED_DIR/retarget.json"
+          echo "REVIEW_EVENT_PATH=$TRUSTED_DIR/retarget.json" >> "$GITHUB_ENV"
+
+      - name: Evaluate the review trigger
+        id: decide
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          EVENT_NAME: ${{ github.event_name }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          REVIEW_BASE: ${{ vars.PR_REVIEW_BASE_BRANCH || github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && "$PR_ACTION" == "closed" ]]; then
+            {
+              echo "cancel_review=true"
+              echo "should_run=false"
+              echo "concurrency_group=pr-review-${PR_NUMBER}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+          # Check the live base for every trigger, including comments and dispatch.
+          base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.base.ref')
+          [[ -n "$base" && -n "$REVIEW_BASE" ]] || exit 1
+          if [[ "$base" != "$REVIEW_BASE" ]]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            if [[ "$EVENT_NAME" == "pull_request" && "$PR_ACTION" == "edited" ]]; then
+              echo "cancel_review=true" >> "$GITHUB_OUTPUT"
+              echo "concurrency_group=pr-review-${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          "$MINAO_BIN" ci gate --github-output --event-path "${REVIEW_EVENT_PATH:-$GITHUB_EVENT_PATH}"
+
+      - name: Clean up trusted reviewer
+        if: always()
+        shell: bash
+        env:
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+        run: |
+          if [[ -n "${TRUSTED_DIR:-}" ]]; then
+            rm -rf -- "$TRUSTED_DIR"
+          fi
+
+  close:
+    name: Cancel in-flight review for closed or retargeted PR
+    needs: [gate]
+    if: needs.gate.outputs.cancel_review == 'true' && needs.gate.outputs.concurrency_group != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    concurrency:
+      # A skipped `review` job never claims its concurrency group, so a
+      # non-skipped lightweight job enters the PR's group to cancel any
+      # in-flight review without installing the bundle or requesting secrets.
+      group: ${{ needs.gate.outputs.concurrency_group }}
+      cancel-in-progress: true
+    steps:
+      - name: Record PR cancellation
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "- PR #${PR_NUMBER}: requested cancellation of any in-flight review." >> "$GITHUB_STEP_SUMMARY"
+
+  review:
+    name: Run On-Demand AI PR Review
+    needs: [debounce, gate]
+    # The only job that writes comments/reviews, pushes guarded fixes, or mints
+    # a WIF token. Runners matching this label must be isolated and destroyed
+    # after one job; untrusted PR content is treated as data.
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    concurrency:
+      # The group and if condition come from the single gate decision. A closed
+      # PR lands in the PR's group (cancelling an in-flight review) without
+      # running a review itself.
+      group: ${{ needs.gate.outputs.concurrency_group }}
+      cancel-in-progress: true
+    if: always() && !cancelled() && needs.debounce.outputs.skip != 'true' && needs.gate.outputs.should_run == 'true'
+    steps:
+      - *trusted
+      - *install
+
+      - *retarget
+
+      - name: Checkout consumer policy (default branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .minao-trusted
+          persist-credentials: false
+
+      - name: Isolate consumer policy
+        shell: bash
+        env:
+          TRUSTED_ROOT: ${{ steps.trusted.outputs.dir }}
+        run: |
+          set -euo pipefail
+          mv -- "${GITHUB_WORKSPACE}/.minao-trusted" "${TRUSTED_ROOT}/checkout"
+
+      - name: Resolve the PR head to review
+        # Fails closed on API errors or unusable SHAs, and only checks out an
+        # exact same-repository head; a fork head always stays empty so the
+        # event default checkout is used and fork runs remain secret-free.
+        id: pr_head
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          REVIEW_BASE: ${{ vars.PR_REVIEW_BASE_BRANCH || github.event.repository.default_branch }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The base may have changed while this job waited for a runner.
+          base=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.base.ref')
+          if [[ -z "$base" || "$base" != "$REVIEW_BASE" ]]; then
+            echo "PR no longer targets the review branch" >&2
+            exit 1
+          fi
+          "$MINAO_BIN" ci gate --resolve-head --github-output --event-path "${REVIEW_EVENT_PATH:-$GITHUB_EVENT_PATH}"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Data under review only; never execute PR-authored scripts/config.
+          # No persisted write token in the untrusted checkout; Minao
+          # authenticates any guarded push from the GH_TOKEN environment.
+          ref: ${{ steps.pr_head.outputs.checkout_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare PR review
+        id: prepare
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}/checkout
+          MINAO_STATE_DIR: ${{ runner.temp }}/minao-pr-${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID || vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID || vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID || vars.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          COMMANDCODE_API_KEY: ${{ secrets.COMMANDCODE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PR_REVIEW_MODEL_OPTIONS: ${{ vars.PR_REVIEW_MODEL_OPTIONS }}
+          PR_REVIEW_PROVIDER: ${{ vars.PR_REVIEW_PROVIDER }}
+          PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
+          MINAO_PROVIDER: ${{ vars.MINAO_PROVIDER }}
+          MINAO_MODEL: ${{ vars.MINAO_MODEL }}
+          MINAO_FRESH_OPENCODE: "true"
+          MINAO_INSTALL_SKILLS: "true"
+          PR_REVIEW_FRESH_OPENCODE: "true"
+          PR_REVIEW_INSTALL_SKILLS: "true"
+        run: |
+          set -euo pipefail
+          "$MINAO_BIN" ci prepare --event-path "${REVIEW_EVENT_PATH:-$GITHUB_EVENT_PATH}" \
+            --state-dir "$MINAO_STATE_DIR" \
+            --trusted-root "${MINAO_BIN%/*}" \
+            --policy-root "$TRUSTED_DIR" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --github-output
+
+      - name: Stage trusted Claude composite action
+        # Copy the bundled composite from the isolated trusted bundle to a
+        # fixed local path after prepare may have adjusted the workspace.
+        if: always() && !cancelled() && (steps.prepare.outputs.auth_mode == 'oauth' || steps.prepare.outputs.auth_mode == 'wif')
+        shell: bash
+        env:
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+        run: |
+          set -euo pipefail
+          src="${TRUSTED_DIR}/actions/claude"
+          dst=".github/actions/minao-claude"
+          if [[ ! -f "$src/action.yml" ]]; then
+            echo "ERROR: trusted Claude composite action is missing from the isolated bundle." >&2
+            exit 1
+          fi
+          mkdir -p .git/info
+          grep -qxF '.github/actions/minao-claude/' .git/info/exclude 2>/dev/null \
+            || printf '\n.github/actions/minao-claude/\n' >> .git/info/exclude
+          rm -rf -- "$dst"
+          mkdir -p "$dst"
+          cp -R "$src/." "$dst/"
+          git ls-files -z -- .github/actions/minao-claude \
+            | xargs -0 -r git update-index --assume-unchanged --
+
+      - name: Run Claude PR review via Claude Code
+        id: claude_review
+        if: steps.prepare.outputs.auth_mode == 'oauth' || steps.prepare.outputs.auth_mode == 'wif'
+        continue-on-error: true
+        timeout-minutes: 25
+        uses: ./.github/actions/minao-claude
+        with:
+          auth-mode: ${{ steps.prepare.outputs.auth_mode }}
+          claude-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic-federation-rule-id: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID || vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic-organization-id: ${{ secrets.ANTHROPIC_ORGANIZATION_ID || vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic-service-account-id: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic-workspace-id: ${{ secrets.ANTHROPIC_WORKSPACE_ID || vars.ANTHROPIC_WORKSPACE_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: ${{ steps.prepare.outputs.claude_prompt }}
+          claude-args: ${{ steps.prepare.outputs.claude_args }}
+
+      - name: Fail over to the next provider after a Claude quota, rate-limit, or auth error
+        id: claude_resume
+        # Always resumes the Go side for OAuth/WIF runs: finalizes the action
+        # transcript, hands eligible provider failures to the next fallback
+        # provider, publishes the review, and keeps the same status handle.
+        if: always() && !cancelled() && (steps.prepare.outputs.auth_mode == 'oauth' || steps.prepare.outputs.auth_mode == 'wif') && steps.claude_review.outcome != 'skipped'
+        timeout-minutes: 45
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}/checkout
+          MINAO_STATE_DIR: ${{ runner.temp }}/minao-pr-${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXECUTION_FILE: ${{ steps.claude_review.outputs.execution_file }}
+          CLAUDE_OUTCOME: ${{ steps.claude_review.outcome }}
+          COMMANDCODE_API_KEY: ${{ secrets.COMMANDCODE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID || vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID || vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID || vars.ANTHROPIC_WORKSPACE_ID }}
+          PR_REVIEW_MODEL_OPTIONS: ${{ vars.PR_REVIEW_MODEL_OPTIONS }}
+          PR_REVIEW_PROVIDER: ${{ vars.PR_REVIEW_PROVIDER }}
+          PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
+          MINAO_PROVIDER: ${{ vars.MINAO_PROVIDER }}
+          MINAO_MODEL: ${{ vars.MINAO_MODEL }}
+          MINAO_FRESH_OPENCODE: "true"
+          MINAO_INSTALL_SKILLS: "true"
+          MINAO_STEP_DEADLINE_SECONDS: "2400"
+        run: |
+          set -euo pipefail
+          case "${CLAUDE_OUTCOME:-failure}" in
+            success) action_outcome="success" ;;
+            failure) action_outcome="failure" ;;
+            *) action_outcome="failure" ;;
+          esac
+          "$MINAO_BIN" ci resume \
+            --state-dir "$MINAO_STATE_DIR" \
+            --trusted-root "${MINAO_BIN%/*}" \
+            --policy-root "$TRUSTED_DIR" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --execution-file "${EXECUTION_FILE:-}" \
+            --action-outcome "$action_outcome" \
+            --step-budget "${MINAO_STEP_DEADLINE_SECONDS}" \
+            --github-output
+
+      - name: Run isolated PR review (includes preflight connectivity check)
+        if: steps.prepare.outputs.auth_mode == 'local'
+        timeout-minutes: 65
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}/checkout
+          MINAO_STATE_DIR: ${{ runner.temp }}/minao-pr-${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID || vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ secrets.ANTHROPIC_ORGANIZATION_ID || vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID || vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID || vars.ANTHROPIC_WORKSPACE_ID }}
+          COMMANDCODE_API_KEY: ${{ secrets.COMMANDCODE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PR_REVIEW_MODEL_OPTIONS: ${{ vars.PR_REVIEW_MODEL_OPTIONS }}
+          PR_REVIEW_PROVIDER: ${{ vars.PR_REVIEW_PROVIDER }}
+          PR_REVIEW_MODEL: ${{ vars.PR_REVIEW_MODEL }}
+          MINAO_PROVIDER: ${{ vars.MINAO_PROVIDER }}
+          MINAO_MODEL: ${{ vars.MINAO_MODEL }}
+          MINAO_FRESH_OPENCODE: "true"
+          MINAO_INSTALL_SKILLS: "true"
+          PR_REVIEW_FRESH_OPENCODE: "true"
+          PR_REVIEW_INSTALL_SKILLS: "true"
+          MINAO_STEP_DEADLINE_SECONDS: "3600"
+        run: |
+          set -euo pipefail
+          "$MINAO_BIN" ci execute \
+            --state-dir "$MINAO_STATE_DIR" \
+            --trusted-root "${MINAO_BIN%/*}" \
+            --policy-root "$TRUSTED_DIR" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --step-budget "${MINAO_STEP_DEADLINE_SECONDS}" \
+            --github-output
+
+      - name: Finalize PR review status comment
+        if: always()
+        shell: bash
+        env:
+          MINAO_BIN: ${{ steps.trusted.outputs.dir }}/minao
+          MINAO_STATE_DIR: ${{ runner.temp }}/minao-pr-${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+          FAILURE_FROM: ${{ steps.claude_resume.outcome }}
+        run: |
+          set -euo pipefail
+          status="${JOB_STATUS:-failure}"
+          if [[ "$status" == "success" && "${FAILURE_FROM:-}" == "failure" ]]; then
+            status="failure"
+          fi
+          "$MINAO_BIN" ci finalize \
+            --state-dir "$MINAO_STATE_DIR" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --job-status "$status" \
+            --github-output
+
+      - name: Restore git hooks config
+        # Finalize restores the captured core.hooksPath in Go; this fallback
+        # clears an isolated hooks path if finalize was interrupted, then
+        # removes the temporary state directory on the disposable runner.
+        if: always()
+        shell: bash
+        env:
+          MINAO_STATE_DIR: ${{ runner.temp }}/minao-pr-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [[ -f "${GITHUB_WORKSPACE}/.git/config" ]] && command -v git >/dev/null 2>&1; then
+            current="$(git -C "$GITHUB_WORKSPACE" config --local --get core.hooksPath 2>/dev/null || true)"
+            case "$current" in
+              *minao-pr-*) git -C "$GITHUB_WORKSPACE" config --local --unset core.hooksPath >/dev/null 2>&1 || true ;;
+            esac
+          fi
+          case "${MINAO_STATE_DIR:-}" in
+            "${RUNNER_TEMP:-/nonexistent}"/*) rm -rf -- "$MINAO_STATE_DIR" ;;
+          esac
+
+      - name: Clean up trusted reviewer
+        if: always()
+        shell: bash
+        env:
+          TRUSTED_DIR: ${{ steps.trusted.outputs.dir }}
+        run: |
+          if [[ -n "${TRUSTED_DIR:-}" ]]; then
+            rm -rf -- "$TRUSTED_DIR"
+          fi
